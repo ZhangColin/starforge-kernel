@@ -1,0 +1,189 @@
+# Starforge Kernel 生产发布手册
+
+本手册不依赖 Codex Sites 或其他 Codex 托管机制。生产环境使用固定 Git 提交、Node.js、独立数据目录和独立浏览器 Profile。
+
+## 1. 隔离边界
+
+开发与生产必须分别拥有：
+
+- 代码工作目录；
+- `KERNEL_DATA_DIR`，其中包含 SQLite、项目资产和渲染产物；
+- 快手、抖音、哔哩哔哩及即梦的浏览器 Profile；小红书不再使用生产浏览器 Profile；
+- 环境变量与供应商密钥；
+- API/CDP 端口；
+- 进程生命周期。
+
+严禁两个环境同时打开同一个 SQLite 文件或 Chrome Profile。开发环境应保持
+`KERNEL_DISTRIBUTION_AUTOMATION_ENABLED=0`，并使用本地/测试供应商组合。
+
+建议目录：
+
+```text
+C:\Starforge\
+├─ releases\<git-sha>\
+├─ current\
+└─ shared\
+   ├─ production.env
+   ├─ data\
+   ├─ browser-profiles\
+   ├─ backups\
+   └─ logs\
+```
+
+`current` 可以是复制出的当前版本，也可以是指向 `releases\<git-sha>` 的 Windows junction。
+数据和登录态绝不能位于 `releases` 内。
+
+## 2. 准备生产配置
+
+将 `.env.production.example` 复制到仓库外：
+
+```powershell
+Copy-Item .env.production.example C:\Starforge\shared\production.env
+```
+
+填入真实路径和密钥。首次启动及每次升级后的验收阶段，必须保持：
+
+```dotenv
+KERNEL_BACKGROUND_AUTOMATION_ENABLED=0
+KERNEL_DISTRIBUTION_AUTOMATION_ENABLED=0
+KERNEL_JIMENG_AUTO_TAKEOVER=0
+```
+
+全局后台开关会停止生成、渲染、流水线、自动修复、即梦接管和发行队列；发行开关是发行队列的独立二次保险；即梦接管开关单独决定网页视频任务是否允许上传和提交。
+
+生产配置还必须固定 `KERNEL_POWERSHELL_PATH`、`KERNEL_FFMPEG_PATH`、
+`KERNEL_FFPROBE_PATH`、`KERNEL_PYTHON_PATH` 的绝对路径。计划任务不会可靠继承交互
+终端的 PATH；未固定时，即梦/发行、占位生图视频、视频质检、字幕和总装会分别在运行到
+外部程序时失败。`/api/health` 的 `systemTools` 必须全部显示 `available: true`。
+
+生产服务默认监听 `127.0.0.1:8788`。需要局域网访问时，优先通过带访问控制的反向代理；不要直接将 API 端口暴露到公网。
+
+## 3. 构建候选版本
+
+只发布确定的提交或 tag，不直接发布有未提交修改的开发目录：
+
+```powershell
+git fetch --tags
+git checkout --detach <tag-or-sha>
+npm ci
+npm run release:verify
+```
+
+校验器默认拒绝脏工作区。本地开发过程中如需提前验证尚未提交的候选，可运行
+`npm run release:verify -- --allow-dirty`；该选项不得用于正式部署。
+
+检查 `dist/release-manifest.json` 中的提交号。`release:verify` 不运行 smoke，因为 smoke 应指向隔离的开发数据和开发 API：
+
+```powershell
+$env:KERNEL_API = "http://127.0.0.1:8787"
+npm run smoke
+```
+
+## 4. 发布前备份
+
+SQLite 可在服务运行时生成一致性快照：
+
+```powershell
+$env:KERNEL_DATA_DIR = "C:\Starforge\shared\data"
+npm run backup:db -- C:\Starforge\shared\backups
+```
+
+脚本会执行 `PRAGMA integrity_check`，并在时间戳目录中写入 `manifest.json`。
+
+该命令只备份 SQLite。媒体资产和浏览器 Profile 应使用独立文件备份策略。复制浏览器 Profile 前必须关闭对应 Chrome；生产媒体建议使用 `robocopy /MIR` 复制到版本化备份盘，但不要把源和目标写反。
+
+如果数据库由其他工作目录迁入，应先预览并事务化改写持久化的绝对数据路径：
+
+```powershell
+npm run data:relocate -- --db C:\Starforge\shared\data\kernel.sqlite `
+  --from C:\旧目录\data --to C:\Starforge\shared\data
+```
+
+确认命中范围、完成备份并停止应用后，才追加 `--apply`。脚本同时处理普通字符串与 JSON 中转义的 Windows 路径，并在提交后执行完整性检查。
+
+## 5. 切换版本
+
+目前数据库字段会在应用启动时自动补齐，因此同一个生产数据库不能同时运行新旧两个版本。使用短暂停机发布：
+
+1. 保持发行自动化关闭；
+2. 停止旧 Starforge 服务；
+3. 完成数据库快照；
+4. 将 `current` 切换到新 release；
+5. 在新 release 中运行 `npm ci` 和 `npm run release:verify`；
+6. 以仓库外的生产环境文件启动；
+7. 验收后再启用发行自动化。
+
+启动命令：
+
+```powershell
+Set-Location C:\Starforge\current
+node --env-file=C:\Starforge\shared\production.env src\server.ts
+```
+
+如果生产环境文件位于 release 根目录并命名为 `.env.production`，也可以使用
+`npm run start:prod`。生产模式未显式设置 `KERNEL_DATA_DIR` 时会拒绝启动，这是防止误用
+release 内数据目录的安全护栏。
+
+生产模式会由 API 进程直接托管 `dist/web`，因此无需 Vite 开发服务器。默认入口为
+`http://127.0.0.1:8788/`。
+
+## 6. 上线验收
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8788/api/health
+npm run distribution:audit -- --platform all
+```
+
+同时检查：
+
+- 首页和至少一个剧集、资产、总装页面；
+- 生产数据库中的任务数量与最新状态；
+- 发行审计没有把不存在的回执判定为成功；
+- CDP 端口和浏览器 Profile 均指向生产专用路径；
+- 日志里出现“只读审计模式”，且没有发行任务自动启动。
+- 小红书旧在途任务已显示为“等待人工发布”，操作区明确显示 `MANUAL ONLY`；
+- 对一条小红书任务调用旧的 `queue-prepare` 或 `reconcile-manual` 操作会返回 HTTP 409；
+- `distribution:audit -- --platform all` 只审计快手、抖音和哔哩哔哩，不访问小红书。
+
+验收通过后，按需要分别启用生产能力：生成/渲染使用 `KERNEL_BACKGROUND_AUTOMATION_ENABLED=1`；即梦网页视频还必须设置 `KERNEL_JIMENG_AUTO_TAKEOVER=1`；其他平台自动发行另由 `KERNEL_DISTRIBUTION_AUTOMATION_ENABLED=1` 控制。小红书始终保持人工辅助模式。仅修改环境文件不会改变已经运行的进程。
+
+`npm run dev:all` 默认关闭开发端即梦自动接管，并预留开发专用 CDP 端口
+`9322/9323` 和 Profile `chrome-profile-dev-a/b`，避免与生产端 `9222/9223`
+争用同一浏览器。确需在开发环境联调即梦时，必须显式设置
+`KERNEL_JIMENG_AUTO_TAKEOVER=1`；不要把开发端口或 Profile 指向生产配置。
+
+### 当前本机 `C:\Starforge` 的建议切换顺序
+
+当前生产采用 `releases\<git-sha>` + `current` junction + 计划任务
+`StarforgeKernelProduction`。开发验收通过后按以下顺序发布：
+
+1. 将开发改动提交，记录候选提交号；不要从脏工作区直接复制。
+2. 在候选提交运行 `npm run release:verify`，并在 8787 开发 API 完成人工回归。
+3. 保持 `C:\Starforge\shared\production.env` 中后台、即梦接管和发行三个自动化开关为 `0`。
+4. 备份 `C:\Starforge\shared\data\kernel.sqlite`，并确认完整性为 `ok`。
+   首次从开发目录拆分时，还要停止服务后运行两次数据边界迁移：一次把旧开发数据根目录
+   替换为 `C:\Starforge\shared\data`，一次把旧内部 API `8787` 替换为生产 `8788`；两次
+   均传入 `--json-root C:\Starforge\shared\data --backup-dir <仓库外备份目录> --apply`。
+5. 将候选提交导出/检出到 `C:\Starforge\releases\<git-sha>`，在新 release 执行 `npm ci` 与 `npm run release:verify`。
+6. 停止 `StarforgeKernelProduction`，把 `C:\Starforge\current` junction 原子切换到新 release，再启动计划任务。
+7. 验证 8788 健康检查、首页与小红书人工辅助流程。启动时只会把旧小红书在途任务迁移为等待人工发布，不会访问小红书。
+8. 验收失败时停止任务，把 `current` 切回原 release。首次发布“小红书人工辅助发行”时必须同时恢复发布前数据库快照，因为新版本会把旧小红书在途任务写成旧界面不认识的 `awaiting_manual_publish` 状态；随后再启动旧计划任务。
+
+小红书改造本身不要求开启任何自动化开关，也不需要迁移或登录浏览器 Profile。
+
+## 7. 常驻服务与访问控制
+
+可使用 WinSW 或 NSSM 把上述 Node 命令注册为 Windows 服务，并将工作目录设为
+`C:\Starforge\current`。标准输出和错误输出应写入 `C:\Starforge\shared\logs`。
+
+若需要 HTTPS、域名或多人访问，在 Node 前增加 Caddy/Nginx。反向代理至少要覆盖 `/api/*`、`/ref/*` 和前端页面，并配置 VPN、单点登录或其他访问控制。本项目目前不应裸露在公网。
+
+## 8. 回滚
+
+1. 关闭发行自动化并停止服务；
+2. 将 `current` 切回上一 release；
+3. 重新启动并检查 `/api/health`；
+4. 如果新版本已经执行了不兼容的数据迁移，停止服务后恢复发布前数据库快照；
+5. 使用 `distribution:audit` 复核平台实况，不因本地回滚而重新提交平台任务。
+
+回滚代码不等于回滚外部平台操作。任何带 `submitClickedAt` 的任务仍应优先只读对账，禁止因发布回滚而盲目重投。

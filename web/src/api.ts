@@ -1,0 +1,1156 @@
+const base = "";
+
+const getCache = new Map<string, { expiresAt: number; value: unknown }>();
+const getInflight = new Map<string, Promise<unknown>>();
+type CallOptions = { cacheMs?: number };
+
+async function call<T>(method: string, path: string, body?: unknown, options: CallOptions = {}): Promise<T> {
+  const key = `${method}:${path}`;
+  const cacheMs = options.cacheMs ?? 0;
+
+  // GET 请求统一做 in-flight 去重；命中短 TTL 缓存时直接返回，避免页面切换、
+  // 路由校正和侧边栏同时请求同一份数据。写操作完成后清空缓存，保证不回读旧数据。
+  if (method === "GET") {
+    const hit = getCache.get(key);
+    if (hit && hit.expiresAt > Date.now()) return hit.value as T;
+    const pending = getInflight.get(key);
+    if (pending) return pending as Promise<T>;
+  }
+
+  const request = (async () => {
+    const res = await fetch(base + path, {
+      method,
+      headers: body === undefined ? {} : { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+    const payload = parsed as
+      | { ok?: boolean; error?: { code: string; message: string; detail?: unknown } }
+      | null;
+    if (!res.ok || payload?.ok === false) {
+      const baseMessage = payload?.error?.message ?? `请求失败 ${res.status}`;
+      const detail = payload?.error?.detail;
+      const suffix = Array.isArray(detail) && detail.length > 0 ? `\n· ${detail.slice(0, 8).join("\n· ")}` : "";
+      const error = new Error(baseMessage + suffix) as Error & { payload?: unknown };
+      // 把原始响应体挂上，界面需要拿 blocked / current 之类的结构化附带信息
+      error.payload = parsed;
+      throw error;
+    }
+    return parsed as T;
+  })();
+
+  if (method === "GET") getInflight.set(key, request);
+  try {
+    const value = await request;
+    if (method === "GET" && cacheMs > 0) {
+      getCache.set(key, { expiresAt: Date.now() + cacheMs, value });
+    }
+    if (method !== "GET") getCache.clear();
+    return value;
+  } finally {
+    if (method === "GET") getInflight.delete(key);
+  }
+}
+
+export type Drama = {
+  id: string; title: string; description: string;
+  /** 该剧统一的画面比例 */
+  aspectRatio: string;
+  /** 视频提交前是否启用人脸井字预处理 */
+  faceGridEnabled: boolean;
+  /** 该漫剧各工作流默认使用的引擎组合。 */
+  enginePreferences: Record<string, string>;
+  productionContract: ProductionContract;
+  productionContractVersion: number;
+  productionContractHash: string;
+  templateSourceDramaId: string | null;
+  createdAt: string; updatedAt: string;
+};
+export type ProductionContract = {
+  schemaVersion: 1;
+  genre: string; visualLanguage: string; palette: string; worldRules: string;
+  characterRules: string; promptRules: string; forbiddenContent: string;
+  pacing: { minShotSeconds: number; maxShotSeconds: number; targetEpisodeSeconds: number; defaultAssemblySpeed: number };
+  dialogue: { dialogueFirst: boolean; narrationPolicy: string };
+  delivery: { aspectRatio: string; resolution: "720P" | "1080P"; fps: number; subtitles: boolean };
+  automation: { mode: "manual" | "safe-auto"; maxConcurrentJobs: number; autoSubtitles: boolean };
+};
+export type ProjectDashboard = {
+  dramaId: string;
+  episodes: { total: number; complete: number };
+  shots: { total: number; keyframes: number; videos: number };
+  assets: { total: number; approved: number; pending: number };
+  jobs: { total: number; active: number; completed: number; failed: number };
+  pipelines: { total: number; running: number; attention: number; completed: number };
+  deliveries: { assemblies: number; rendered: number; subtitled: number };
+  storage: { bytes: number; files: number };
+};
+export type Episode = {
+  id: string; dramaId: string; code: string; title: string; ord: number;
+  synopsis: string; sourceScript: string; seasonNo: number | null;
+  seasonLabel: string; sourceKey: string; durationMs: number;
+  /** 已成功渲染总装成片，用于剧集完成态标记。 */
+  assemblyComplete: boolean;
+  createdAt: string; updatedAt: string;
+};
+export type EpisodeSummary = Omit<Episode, "synopsis" | "sourceScript">;
+export type ShotNav = Pick<Shot, "id" | "episodeId" | "code" | "title" | "ord" | "hasPreferredVideo">;
+export type EpisodePipeline = {
+  id: string;
+  runId: string;
+  episodeId: string;
+  status: "running" | "paused" | "attention" | "completed" | "cancelled";
+  stage: "resplit" | "mount-assets" | "prepare-assets" | "write-keyframe-prompts" | "generate-keyframes" | "write-video-prompts" | "generate-videos"
+    | "create-assembly" | "technical-trim" | "director-review" | "assembly-qc" | "render-master" | "generate-subtitles" | "render-subtitles" | "delivery-qc" | "completed";
+  stageLabel: string;
+  config: {
+    textProfileId: string; imageProfileId: string; videoProfileId: string;
+    jimengModel: "Seedance 2.0 mini" | "Seedance 2.5";
+    minSeconds: number; maxSeconds: number; targetSeconds: number;
+    resplitPolicy?: "continue" | "rebuild";
+    finishTarget: "subtitled-final"; assemblyMode: "safe-auto"; autoSubtitles: true;
+    videoIdentityQcEnabled?: boolean;
+    autoReviewEnabled?: boolean;
+    reviewProfileId?: string;
+  };
+  progress: number;
+  message: string;
+  error: { code: string; message: string } | null;
+  activeJobId: string | null;
+  skippedTasks: Array<{
+    targetId: string;
+    label: string;
+    stage: string;
+    action: string;
+    code: string;
+    message: string;
+    attempts: number;
+    skippedAt: string;
+  }>;
+  partialCompletion: boolean;
+  finalComplete: boolean;
+  resumeAudit: {
+    scannedAt: string;
+    mode: "fresh" | "continue";
+    entryStage: EpisodePipeline["stage"];
+    preserved: string[];
+    missing: string[];
+    counts: {
+      shots: number; referencedShots: number; approvedAssets: number; referencedAssets: number;
+      keyframePrompts: number; keyframes: number; videoPrompts: number; videos: number;
+    };
+  } | null;
+  outputs: {
+    assemblyId: string | null; masterRenderId: string | null; subtitleTrackId: string | null;
+    directorApplied: number; directorSkipped: number;
+    deliveryQc: { checkedAt: string; masterReady: boolean; subtitleReady: boolean; subtitleStale: boolean } | null;
+  };
+  counts: {
+    shots: number; assetsReady: number; assetsTotal: number;
+    keyframePrompts: number; keyframes: number; videoPrompts: number; videos: number;
+  };
+  createdAt: string; updatedAt: string; startedAt: string | null; finishedAt: string | null;
+  resetHistory: { count: number; lastResetAt: string | null };
+};
+export type PipelineLaneId = "planning" | "assets" | "prompt" | "image" | "video" | "assembly";
+export type PipelineExecutionLane = {
+  id: PipelineLaneId;
+  label: string;
+  active: number;
+  limit: number;
+  waiting: number;
+};
+export type PipelineExecutionItem = {
+  id: string;
+  dramaId: string;
+  dramaTitle: string;
+  episodeId: string;
+  episodeCode: string;
+  episodeTitle: string;
+  status: "running" | "paused" | "attention";
+  stage: EpisodePipeline["stage"];
+  stageLabel: string;
+  lane: PipelineLaneId;
+  laneLabel: string;
+  progress: number;
+  message: string;
+  activeJobId: string | null;
+  retryCount: number;
+  skippedCount: number;
+  error: { code: string; message: string } | null;
+  updatedAt: string;
+};
+export type PipelineFeed = {
+  lanes: PipelineExecutionLane[];
+  pipelines: PipelineExecutionItem[];
+};
+
+export type ShotPanel = {
+  position: string; role: string; description: string;
+};
+export type Shot = {
+  id: string; episodeId: string; code: string; title: string; ord: number;
+  durationMs: number; prompt: string; negativePrompt: string; specJson: string;
+  keyframePrompt: string; keyframePanels: ShotPanel[]; videoPrompt: string; videoPromptModel: string;
+  focusCharacters: string[];
+  cognitionTasks: CharacterCognitionTask[];
+  /** 剧集接口附加：该分镜是否已有优选视频，用于左侧导航状态点。 */
+  hasPreferredVideo?: boolean;
+};
+export type CharacterCognitionTask = {
+  characterName: string;
+  type: "introduce" | "reinforce" | "differentiate" | "relationship" | "payoff";
+  priority: "primary" | "secondary";
+  audienceTakeaway: string;
+  recognitionCue: string;
+  familiarityBefore: number;
+  familiarityAfter: number;
+};
+export type CognitionQcIssue = {
+  level: "error" | "warning" | "info";
+  code: string;
+  message: string;
+  shotId?: string;
+  characterName?: string;
+};
+export type EpisodeCognitionPlan = {
+  version: string;
+  episodeId: string;
+  episodeCode: string;
+  enabled: boolean;
+  sourceHash: string;
+  generatedAt: string;
+  characters: Array<{
+    characterName: string;
+    roleTier: "main" | "supporting" | "one-off" | "group";
+    familiarityBefore: number;
+    familiarityAfter: number;
+    appearanceCount: number;
+    firstShotCode: string;
+  }>;
+  shots: Array<{
+    shotId: string;
+    shotCode: string;
+    shotTitle: string;
+    focusCharacters: string[];
+    tasks: CharacterCognitionTask[];
+  }>;
+  qc: {
+    mode: "advisory";
+    status: "pass" | "warning" | "fail";
+    checkedAt: string;
+    issues: CognitionQcIssue[];
+    summary: { profiles: number; characters: number; plannedShots: number; introductionTasks: number; reinforcementTasks: number };
+  };
+};
+export type CharacterCognitionResponse = {
+  enabled: boolean;
+  plan: EpisodeCognitionPlan | null;
+  profiles: Array<{
+    characterName: string;
+    roleTier: "main" | "supporting" | "one-off" | "group";
+    identityHook: string;
+    behaviorHook: string;
+  }>;
+  familiarity: Array<{
+    characterName: string;
+    familiarityBefore: number;
+    familiarityAfter: number;
+    levelBefore: string;
+    levelAfter: string;
+    exposureCount: number;
+  }>;
+};
+export type Asset = {
+  id: string; jobId: string | null; kind: string; mime: string; path: string;
+  bytes: number; width: number | null; height: number | null; durationMs: number | null;
+  selected: boolean; createdAt: string;
+  identityQc?: VideoIdentityQc | null;
+  keyframeQc?: KeyframeImageQc | null;
+};
+export type KeyframeImageQc = {
+  assetId: string;
+  shotId: string;
+  status: "pending" | "running" | "passed" | "warning" | "failed" | "error";
+  report: null | {
+    version: string;
+    overall: "pass" | "warning" | "fail";
+    score: number;
+    summary: string;
+    hardIssues: string[];
+    warnings: string[];
+    feedback: string;
+    checkedAt: string;
+    referenceManifest: string;
+  };
+  error: { code: string; message: string } | null;
+  references: Array<{ index: number; title: string; role: string; path: string }>;
+  profileId: string;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+};
+export type VideoIdentityQc = {
+  assetId: string;
+  shotId: string;
+  status: "pending" | "running" | "passed" | "failed" | "error";
+  report: null | {
+    version: string;
+    overall: "pass" | "fail" | "inconclusive";
+    summary: string;
+    checkedAt: string;
+    sampleTimesMs: number[];
+    characters: Array<{
+      name: string;
+      status: "pass" | "fail" | "inconclusive";
+      visibleSamples: string[];
+      genderConsistent: boolean | null;
+      identityConsistent: boolean | null;
+      duplicateFree: boolean | null;
+      evidence: string;
+      issues: string[];
+    }>;
+  };
+  error: { code: string; message: string } | null;
+  profileId: string;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+};
+export type Job = {
+  id: string; dramaId: string | null; dramaTitle: string | null; capability: string; profileLabel: string; adapter: string; status: "queued" | "running" | "succeeded" | "failed" | "cancelled"; progress: number | null;
+  workerLane: "codex-keyframe-image" | "codex-asset-image" | "codex-asset-brief" | "codex-keyframe-prompt" | "codex-video-prompt" | "codex-prompt-writing" | "codex-episode-resplit" | "codex-asset-mount" | "codex-analysis" | "browser-automation" | "external";
+  workerLaneLabel: string;
+  targetType: string; targetId: string; targetLabel: string | null;
+  reviewKind: "keyframe-prompt" | "video-prompt" | "asset-brief" | "episode-resplit" | "asset-mount" | null;
+  retryOfJobId: string | null;
+  output: { kind: string; text?: string; path?: string; assetId?: string; raw?: unknown } | null;
+  error: { code: string; message: string } | null; costMicros: number;
+  pinned: boolean; prioritizedAt: string | null;
+  /** 即梦任务包已创建但网页尚未接管；此时数据库层可能已经显示 running。 */
+  queuePending?: boolean; queueLabel?: string | null;
+  createdAt: string; finishedAt: string | null;
+};
+export type JimengBrowserTask = {
+  id: string;
+  jobId: string;
+  state: "awaiting_browser" | "filling" | "auto_confirming" | "awaiting_confirmation" | "submitted" | "awaiting_collection" | "collecting_result" | "blocked_setup" | "blocked_interference" | "awaiting_manual" | "paused" | "cancelled" | "completed" | "failed";
+  pageUrl: string;
+  browserModel: string;
+  controller?: {
+    mode: "codex" | "deepseek";
+    kind: "codex-agent" | "deepseek-compatible";
+    label: string;
+    frozenAt: string;
+  };
+  workerSlot?: "A" | "B";
+  conversationTitle: string;
+  priority: number;
+  prioritizedAt?: string;
+  promptSha256: string;
+  referenceImages: { index: number; role: string; title: string; sha256?: string }[];
+  uploadPolicy?: {
+    expectedUniqueCount: number;
+    requireRemoteAudit: boolean;
+    rejectDuplicates: boolean;
+    strategy: "file-picker-multiselect" | "clipboard-paste-prune-transient-duplicate";
+    verifyAfterEachImage: boolean;
+    maxTransientCopiesPerImage: number;
+  };
+  uploadAudit?: { expectedCount: number; receivedCount: number; uniqueCount: number; duplicateCount: number; verifiedAt: string };
+  createdAt: string;
+  updatedAt: string;
+  submittedAt?: string;
+  estimatedCredits?: number;
+  confirmationPolicy?: { mode: "auto-below-limit"; maxCreditsPerVideo: number };
+  confirmationDecision?: "auto_approved" | "manual_required";
+  confirmationDecidedAt?: string;
+  conversationRenamedAt?: string;
+  resultCallback?: { url: string; pollIntervalMs: number; installedAt?: string };
+  resultDetectedAt?: string;
+  resultCollectionStartedAt?: string;
+  remoteMediaUrl?: string;
+  remoteUrl?: string;
+  remoteProgressPercent?: number;
+  remoteProgressAt?: string;
+  manualResolution?: { assetId: string; resolvedAt: string; source: "selected-shot-video" };
+  pausedFromState?: JimengBrowserTask["state"];
+  pausedAt?: string;
+  cancelledAt?: string;
+  cancelReason?: string;
+  error?: string;
+  automation: {
+    checkpoint: "task_created" | "page_opened" | "model_selected" | "references_uploaded" | "prompt_filled" | "submitted" | "conversation_renamed" | "result_watch_installed" | "result_detected" | "result_collected";
+    checkpointAt: string;
+    uploadedReferenceCount: number;
+    stageAttempt: number;
+    maxStageAttempts: number;
+    dedicatedSessionName: string;
+    selectedModel?: string;
+    modelAudit?: {
+      requestedModel: string;
+      optionText: string;
+      selectorText: string;
+      verifiedAt: string;
+    };
+    generationSettingsAudit?: {
+      requestedMode: "视频生成";
+      modeText: string;
+      requestedAspectRatio: string;
+      aspectRatioText: string;
+      requestedResolution: string;
+      resolutionText: string;
+      requestedDurationSeconds: number;
+      durationText: string;
+      verifiedAt: string;
+    };
+    workPageFingerprint?: string;
+    interferenceDetectedAt?: string;
+    lease?: { owner: string; acquiredAt: string; heartbeatAt: string; expiresAt: string };
+  };
+};
+export type CostCurrencyAmount = {
+  currency: string; committedMicros: number; succeededMicros: number; failedMicros: number; activeMicros: number;
+};
+export type CostMetrics = {
+  jobs: number; succeededJobs: number; failedJobs: number; activeJobs: number; queuedJobs: number;
+  pricedJobs: number; unpricedJobs: number; amounts: CostCurrencyAmount[];
+};
+export type CostGroup = CostMetrics & { key: string; label: string; capability?: string };
+export type CostSummary = {
+  generatedAt: string; overall: CostMetrics; byCapability: CostGroup[]; byProfile: CostGroup[];
+};
+export type ImportPreview = {
+  summary: {
+    episodes: number; shots: number; alreadyExists: string[]; warnings: string[]; totalDurationMs: number;
+  };
+  episodes: {
+    code: string; title: string; ord: number; shotCount: number;
+    durationMs: number; seasonLabel: string; exists: boolean;
+  }[];
+};
+export type ImportResult = {
+  episodesCreated: number;
+  shotsCreated: number;
+  skippedEpisodes: string[];
+};
+
+export type AssetCategory =
+  | "visual-system"
+  | "character-main" | "character-supporting" | "character-one-off"
+  | "location-core" | "location-recurring" | "location-one-off"
+  | "prop-key" | "prop-recurring" | "prop-one-off";
+
+export type AssetItem = {
+  id: string; dramaId: string | null;
+  kind: "visual-system" | "character" | "location" | "prop";
+  category: AssetCategory;
+  entityCode: string; entityName: string;
+  itemType: "style-master" | "identity-face" | "stage-outfit" | "location-master" | "prop-master";
+  variant: string; seq: number; uid: string; title: string;
+  prompt: string; negativePrompt: string; aspectRatio: string; specJson: string;
+  status: "draft" | "generating" | "generated" | "approved" | "archived";
+  approvedAssetId: string | null;
+  dependencies?: AssetDependency[];
+  rejectionCount?: number;
+};
+export type AssetDependency = {
+  id: string; role: string; required: boolean; dependsOnId: string;
+  upstream?: { uid: string; title: string; status: string; approvedAssetId: string | null };
+};
+export type AssetCandidate = {
+  id: string; kind: string; path: string; bytes: number;
+  width: number | null; height: number | null; selected: boolean; createdAt: string;
+};
+export type MountedEntity = {
+  kind: string; category?: AssetCategory; name: string; itemType?: string;
+  matchedItemId?: string; matchedUid?: string; matchedTitle?: string; matchedStatus?: string;
+  needsCreate: boolean; visual?: string;
+};
+export type ShotMountPlan = {
+  shotId: string; code: string; title: string;
+  entities: MountedEntity[]; newRefCount: number;
+};
+export type EpisodeMountPlan = {
+  episodeId: string; episodeCode: string; episodeTitle: string;
+  shots: ShotMountPlan[];
+  newEntities: { kind: string; category: AssetCategory; name: string; visual: string; itemType: string; prompt: string; aspectRatio: string; consistency?: string; reason?: string }[];
+  summary: { shots: number; totalEntities: number; matched: number; toCreate: number; newRefs: number; skippedExistingRefs: number };
+  warnings: string[];
+  profileLabel?: string;
+};
+
+export type PromptPanel = { label?: string; position?: string; role?: string; description: string };
+export type WrittenPrompt = {
+  target: "keyframe" | "video";
+  prompt: string;
+  panels?: PromptPanel[];
+  keyframeCount?: number;
+  profileLabel?: string;
+};
+export type CodexPromptTask = {
+  status: "queued" | "running" | "retrying" | "succeeded" | "failed";
+  target?: "keyframe" | "video";
+  job: Job;
+  result?: WrittenPrompt;
+  note?: string;
+  error?: { code: string; message: string; detail?: string[] } | null;
+  remediation?: RejectionRemediationCycle | null;
+  audit?: RejectionRemediationCycle["audit"];
+};
+
+export type AssetDesignBrief = {
+  visualIdentity: string; artDirection: string; materialsAndPalette: string;
+  atmosphere: string; usageContext: string; consistencyRules: string[];
+  prompt: string; negativePrompt: string; warnings: string[]; profileLabel?: string;
+};
+export type AssetBriefTask = {
+  status: "queued" | "running" | "retrying" | "succeeded" | "failed";
+  job: Job; result?: AssetDesignBrief; note?: string; autoApproved?: boolean;
+  error?: { code: string; message: string; detail?: string[] } | null;
+};
+
+export type ShotAssetRef = {
+  id: string; shotId: string; itemId: string; role: string; createdAt: string;
+  item?: { uid: string; title: string; kind: string; category: AssetCategory; entityName: string; itemType: string; status: string };
+  ready: boolean;
+  resolvedAssetId: string | null;
+  resolvedPath: string | null;
+  blockedReason?: string;
+};
+
+export type AssetEvent = {
+  id: string; itemId: string;
+  action: "approved" | "unapproved" | "rejected" | "candidate_deleted" | "rejection_cancelled" | "rejection_restored";
+  assetId: string | null; previousAssetId: string | null;
+  reason: string; actor: string; createdAt: string;
+};
+
+export type Rejection = {
+  id: string; reason: string; resolved: boolean; assetId: string | null;
+  mediaKind: string | null; createdAt: string;
+};
+
+export type RejectionAuditCheck = {
+  rejectionId: string;
+  covered: boolean;
+  evidence: string;
+  missingInstruction: string;
+};
+
+export type RejectionRemediationCycle = {
+  id: string;
+  shotId: string;
+  triggerAssetId: string | null;
+  triggerMediaKind: "image" | "video" | "other";
+  target: "keyframe";
+  status: "queued" | "running" | "audit_retry" | "ready" | "applied" | "audit_failed" | "failed";
+  rejectionIds: string[];
+  rejectionSnapshot: { id: string; reason: string; mediaKind: "image" | "video" | "other" }[];
+  jobId: string | null;
+  profileId: string;
+  audit: {
+    covered?: boolean;
+    summary?: string;
+    checks?: RejectionAuditCheck[];
+    missing?: RejectionAuditCheck[];
+    promptSha256?: string;
+    checkedAt?: string;
+    assetCooperation?: {
+      requested: number;
+      createdItems: number;
+      createdUids: string[];
+      addedRefs: number;
+      mounted: { itemId: string; uid: string; title: string; created: boolean }[];
+      skipped: { name: string; reason: string }[];
+      complete: boolean;
+    };
+  };
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type RejectionRemediationResult =
+  | { cycle: RejectionRemediationCycle; job: Job }
+  | { cycle: RejectionRemediationCycle | null; error: { code: string; message: string } };
+
+export type ReplaceBlocked = {
+  shots: { code: string; title: string; assets: number }[];
+  totalAssets: number;
+};
+
+export type ResplitBeat = { startSec: number; endSec: number; action: string };
+export type ResplitDialogue = { speaker: string; line: string; startSec: number; endSec: number };
+export type ResplitNarration = {
+  line: string; startSec: number; endSec: number;
+  purpose: "context" | "causality" | "stakes" | "transition" | "hook";
+};
+export type ResplitShot = {
+  title: string; durationSec: number; logline: string; firstFrame: string;
+  beats: ResplitBeat[]; performance: string; camera: string;
+  dialogue: ResplitDialogue[]; lastFrame: string;
+  narration: ResplitNarration[];
+  focusCharacters: string[];
+  cognitionTasks: CharacterCognitionTask[];
+  imagePrompt?: string; videoPrompt?: string; prompt?: string;
+};
+export type ResplitPlan = {
+  shots: ResplitShot[]; totalSeconds: number; warnings: string[]; profileLabel?: string; variantLabel?: string;
+  narrativeAudit?: {
+    dialogueSeconds: number; narrationSeconds: number; speechSeconds: number;
+    speechCoveragePercent: number; dialogueCoveragePercent: number; narrationCoveragePercent: number;
+    narrationSharePercent: number; narrationCount: number; silentShotCount: number;
+  };
+};
+export type CodexResplitTask = {
+  status: "queued" | "running" | "retrying" | "succeeded" | "failed";
+  job: Job;
+  plan?: ResplitPlan;
+  options?: { minSeconds: number; maxSeconds: number; targetSeconds: number; narrativeEnhancement?: boolean };
+  note?: string;
+  error?: { code: string; message: string; detail?: string[] } | null;
+};
+export type CodexMountTask = {
+  status: "queued" | "running" | "retrying" | "succeeded" | "failed";
+  job: Job;
+  plan?: EpisodeMountPlan;
+  note?: string;
+  error?: { code: string; message: string; detail?: string[] } | null;
+};
+
+export type ShotReference = {
+  id: string; shotId: string; role: string; label: string;
+  assetId: string | null; path: string | null; mime: string;
+  publicUrl: string; createdAt: string;
+};
+export type AssemblyTransition = { type: "hard-cut" | "fade"; durationMs: number };
+export type AssemblyClip = {
+  id: string; shotId: string; assetId: string; sourceInMs: number; sourceOutMs: number;
+  transitionIn: AssemblyTransition; audioEnabled: boolean; speed: number;
+  shotCode?: string; shotTitle?: string; assetPath?: string | null; assetExists?: boolean;
+  sourceDurationMs?: number | null; width?: number | null; height?: number | null; effectiveDurationMs?: number;
+};
+export type AssemblyQcIssue = {
+  level: "error" | "warning"; code: string; message: string; shotId?: string; clipId?: string;
+};
+export type AssemblyQcReport = {
+  ok: boolean; generatedAt: string; totalDurationMs: number; clipCount: number;
+  missingShots: { id: string; code: string; title: string }[];
+  excludedShots?: { id: string; code: string; title: string }[];
+  issues: AssemblyQcIssue[];
+};
+export type AssemblyRender = {
+  id: string; assemblyId: string; status: string; progress: number | null; outputPath: string | null;
+  fileName: string | null;
+  width: number | null; height: number | null; durationMs: number | null;
+  error: { code: string; message: string } | null;
+  pinned: boolean; prioritizedAt: string | null;
+  createdAt: string; startedAt: string | null; finishedAt: string | null;
+};
+export type AssemblyAdvice = {
+  clipId?: string; shotId?: string; shotCode?: string;
+  action: "trim" | "remove-range" | "transition" | "reorder" | "speed" | "regenerate" | "manual";
+  instruction: string; reason: string; parameters?: Record<string, unknown>;
+};
+export type AssemblyAdvisorAnswer = {
+  reply: string; severity: "info" | "warning" | "critical"; suggestions: AssemblyAdvice[];
+  reviewCoverage?: {
+    continuity: AssemblyReviewCheck;
+    paceAndRepetition: AssemblyReviewCheck;
+  };
+  application?: { runKey: string; appliedCount: number; skippedCount: number; completedAt: string };
+};
+export type AssemblySpeechConflict = {
+  kind: "dialogue" | "narration"; speaker: string; text: string;
+  startSourceMs: number; endSourceMs: number;
+};
+export type AssemblyReviewCheck = {
+  checked: boolean; status: "passed" | "issues" | "not-checked"; summary: string;
+  checkedClipCount: number; checkedBoundaryCount: number; affectedShotCodes: string[];
+};
+export type SafeDirectorRunSummary = {
+  runKey: string; reply: string; severity: "info" | "warning" | "critical";
+  reviewCoverage?: AssemblyAdvisorAnswer["reviewCoverage"];
+  applied: { action: AssemblyAdvice["action"]; shotCode: string; instruction: string }[];
+  skipped: { action: AssemblyAdvice["action"]; shotCode: string; instruction: string; reason: string }[];
+};
+export type AssemblyAiMessage = {
+  id: string; assemblyId: string; role: "user" | "assistant"; content: string;
+  payload: AssemblyAdvisorAnswer | null; createdAt: string;
+};
+
+export type AssemblyRenderFeedItem = AssemblyRender & {
+  dramaId: string; assemblyTitle: string; dramaTitle: string; episodeCode: string; episodeTitle: string;
+};
+export type DistributionPlatform = "kuaishou" | "xiaohongshu" | "douyin" | "bilibili";
+export type DistributionTaskStatus = "draft" | "awaiting_manual_publish" | "queued_prepare" | "preparing" | "awaiting_confirmation" | "queued_publish" | "publishing" | "queued_reconcile" | "reconciling" | "platform_reviewing" | "platform_scheduled" | "published" | "rejected" | "needs_revision" | "failed" | "cancelled";
+export type DistributionInteraction = { allowDuet: boolean; allowDownload: boolean; showInLocal: boolean };
+export type DistributionPlatformOptions = {
+  configurationVersion?: number;
+  collectionPolicy?: "required" | "omit";
+  partitionPrimary?: string; partitionSecondary?: string; syncDynamic?: boolean;
+  commentsEnabled?: boolean; danmakuEnabled?: boolean; allowRepost?: boolean;
+  coverIndependent?: boolean; aiDisclosure?: string; originality?: string;
+  creationStatement?: string; activityName?: string; participatingTopic?: string; synopsis?: string; fanDynamicText?: string;
+  commercialPromotion?: boolean; addWatermark?: boolean; cardEnabled?: boolean; chaptersEnabled?: boolean;
+  externalSubtitles?: boolean; dolbyAudio?: boolean; hiResAudio?: boolean; panorama?: boolean; hideFromProfile?: boolean;
+};
+export type DistributionChannel = {
+  id: string; dramaId: string; platform: DistributionPlatform; accountLabel: string; enabled: boolean;
+  config: Record<string, unknown>; createdAt: string; updatedAt: string;
+};
+export type DistributionPoster = {
+  path: string; fileName: string; exists: boolean; width: number | null; height: number | null;
+  ratio: string | null; requiredRatio: "3:4" | "4:3" | "16:9"; valid: boolean;
+};
+export type DistributionCandidate = {
+  renderId: string; subtitleTrackId: string; mediaKind: "subtitle-burned"; assemblyId: string; fileName: string; fileExists: boolean;
+  width: number | null; height: number | null; durationMs: number | null; finishedAt: string;
+  dramaTitle: string; episodeCode: string; episodeTitle: string; taskId: string | null; taskStatus: string | null;
+  cover: DistributionPoster | null; coverLandscape: DistributionPoster | null;
+};
+export type DistributionTask = {
+  id: string; dramaId: string; platform: DistributionPlatform; renderId: string; status: DistributionTaskStatus;
+  subtitleTrackId: string | null; mediaKind: "subtitle-burned" | "master";
+  title: string; description: string; hashtags: string[]; coverPath: string | null; cover: DistributionPoster | null;
+  coverLandscapePath: string | null; coverLandscape: DistributionPoster | null; platformOptions: DistributionPlatformOptions;
+  publishMode: "immediate" | "scheduled"; scheduledAt: string | null; visibility: "public" | "friends" | "private";
+  authorDeclaration: string; collectionName: string; interaction: DistributionInteraction;
+  browser: Record<string, unknown>; platformPostId: string | null; platformPostUrl: string | null;
+  error: { code: string; message: string } | null;
+  media: { fileName: string; exists: boolean; outputPath: string | null; durationMs: number | null };
+  dramaTitle: string; episodeCode: string; episodeTitle: string; assemblyId: string;
+  createdAt: string; updatedAt: string; preparedAt: string | null; publishedAt: string | null;
+  pinned: boolean; prioritizedAt: string | null;
+};
+export type AssemblySubtitleCue = {
+  id: string; kind: "dialogue" | "narration"; speaker: string; text: string;
+  startMs: number; endMs: number; shotId: string; shotCode: string;
+};
+export type AssemblySubtitleStyle = {
+  fontName: string; fontSize: number; primaryColor: string; narrationColor: string;
+  outlineColor: string; outlineWidth: number; marginBottom: number; maxCharsPerLine: number; showSpeaker: boolean;
+};
+export type AssemblySubtitleTrack = {
+  id: string; assemblyId: string; sourceRenderId: string | null; alignmentMode: "structured" | "speech-aligned";
+  status: "draft" | "queued" | "running" | "succeeded" | "failed"; progress: number | null;
+  cues: AssemblySubtitleCue[]; style: AssemblySubtitleStyle; stale: boolean;
+  sourceRenderCurrent: boolean; sourceRenderRepairable: boolean;
+  files: { srt: boolean; ass: boolean; video: boolean };
+  fileName: string | null;
+  pinned: boolean; prioritizedAt: string | null;
+  error: { code: string; message: string } | null;
+  createdAt: string; updatedAt: string; startedAt: string | null; finishedAt: string | null;
+};
+
+export type AssemblySubtitleFeedItem = AssemblySubtitleTrack & {
+  dramaId: string;
+  assemblyTitle: string;
+  dramaTitle: string;
+  episodeCode: string;
+  episodeTitle: string;
+};
+
+export type ReferencePackingMember = {
+  logicalId: string; label: string; title: string; uid: string; role: string;
+};
+export type ReferencePackingSlot = {
+  key: string; label: string; kind: "standalone" | "board"; role: string;
+  members: ReferencePackingMember[];
+};
+export type ReferencePackingPreview = {
+  version: 1; profileId: string; profileLabel: string; maxReferences: number;
+  logicalCount: number; physicalCount: number; strategy: "individual" | "merged";
+  manifest: string; slots: ReferencePackingSlot[]; warnings: string[];
+};
+export type ReferencePackingResponse = {
+  preview: ReferencePackingPreview;
+  blocked: { uid: string; title: string; reason: string }[];
+};
+
+export type AssemblyCandidate = {
+  dramaId: string; dramaTitle: string; episodeId: string; episodeCode: string; episodeTitle: string;
+  episodeOrd: number; shotCount: number; selectedVideoCount: number; missingCodes: string[];
+  assemblyId: string | null; assemblyStatus: string | null;
+};
+export type AssemblySummary = {
+  id: string; episodeId: string; title: string; status: string;
+  dramaTitle: string; episodeCode: string; episodeTitle: string; clipCount: number; totalDurationMs: number;
+  canvas: { width: number; height: number; fps: number }; updatedAt: string;
+};
+export type AssemblyDetail = {
+  id: string; episodeId: string; dramaId: string; dramaTitle: string; episodeCode: string; episodeTitle: string;
+  title: string; status: string; canvas: { width: number; height: number; fps: number };
+  clips: AssemblyClip[];
+  excludedShotIds: string[];
+  excludedShots: { id: string; code: string; title: string }[];
+  qc: AssemblyQcReport | null; renders: AssemblyRender[];
+  canUndo: boolean;
+  createdAt: string; updatedAt: string;
+};
+
+export type ReferenceHostConfig = {
+  adapter: "auto" | "tmpfiles" | "uguu" | "x0" | "self" | "custom" | "none";
+  /** 自建图床的公网访问地址（Cloudflare Tunnel 等） */
+  publicBaseUrl?: string;
+  customEndpoint?: string;
+  customField?: string;
+};
+export type ReferenceHostProbe = {
+  ok: boolean; url?: string; expiresAt?: string; provider?: string;
+  error?: { code: string; message: string };
+};
+
+export type ConfigField = {
+  key: string; label: string; kind?: "text" | "password" | "number" | "select";
+  options?: { value: string; label: string }[];
+  placeholder?: string; help?: string;
+};
+export type ProfileHealth = {
+  ok: boolean; problems: string[]; secretSet: boolean;
+  secretSource: "stored" | "env" | "none"; secretHint: string;
+};
+export type Profile = {
+  id: string; label: string; capability: string; adapter: string; enabled: boolean; priority: number;
+  config: Record<string, unknown>; secretRef?: string;
+  transfer: { dataClasses: string[]; payloadShape: string; region?: string; note?: string };
+  features: Record<string, unknown>;
+  health?: ProfileHealth;
+  configFields?: ConfigField[];
+  modelSuggestions?: string[];
+  pricing?: { unit: string; microsPerUnit: number; currency: string };
+};
+export type TestConnectionResult = {
+  ok: boolean; models: string[]; note?: string; suggestions: string[];
+  error?: { code: string; message: string };
+};
+
+export const api = {
+  health: () => call<{
+    at: string;
+    runtime: {
+      backgroundAutomationEnabled: boolean;
+      distributionAutomationEnabled: boolean;
+      jimengAutoTakeoverEnabled: boolean;
+    };
+    systemTools: Record<"powershell" | "ffmpeg" | "ffprobe" | "python", {
+      executable: string;
+      configured: boolean;
+      absolute: boolean;
+      available: boolean;
+      version?: string;
+      error?: string;
+    }>;
+  }>("GET", "/api/health"),
+  dramas: () => call<{ dramas: Drama[] }>("GET", "/api/dramas", undefined, { cacheMs: 15_000 }),
+  createDrama: (body: { title: string; description?: string; aspectRatio?: string; productionContract?: Partial<ProductionContract>; templateDramaId?: string; copyEnginePreferences?: boolean }) =>
+    call<{ drama: Drama }>("POST", "/api/dramas", body),
+  updateDrama: (id: string, patch: { title?: string; description?: string; aspectRatio?: string; faceGridEnabled?: boolean; enginePreferences?: Record<string, string>; productionContract?: ProductionContract }) =>
+    call<{ drama: Drama }>("PATCH", `/api/dramas/${id}`, patch),
+  updateDramaAutomationMode: (id: string, mode: "codex" | "deepseek") =>
+    call<{ drama: Drama }>("PATCH", `/api/dramas/${id}/automation-mode`, { mode }),
+  updateDramaEnginePreferences: (id: string, patch: Record<string, string>) =>
+    call<{ drama: Drama }>("PATCH", `/api/dramas/${id}/engine-preferences`, { patch }),
+  drama: (id: string) => call<{ drama: Drama; episodes: EpisodeSummary[] }>("GET", `/api/dramas/${id}`, undefined, { cacheMs: 15_000 }),
+  dramaDashboard: (id: string) => call<{ dashboard: ProjectDashboard }>("GET", `/api/dramas/${id}/dashboard`),
+  createEpisode: (dramaId: string, title: string) =>
+    call<{ episode: Episode }>("POST", `/api/dramas/${dramaId}/episodes`, { title }),
+  episode: (id: string) => call<{ episode: Episode; shots: Shot[] }>("GET", `/api/episodes/${id}`, undefined, { cacheMs: 4_000 }),
+  episodeNav: (id: string) => call<{ episode: EpisodeSummary; shots: ShotNav[] }>("GET", `/api/episodes/${id}/nav`, undefined, { cacheMs: 30_000 }),
+  episodePipeline: (id: string) =>
+    call<{ pipeline: EpisodePipeline | null }>("GET", `/api/episodes/${id}/pipeline`),
+  pipelineFeed: (dramaId?: string) => {
+    const query = dramaId ? `?dramaId=${encodeURIComponent(dramaId)}` : "";
+    return call<PipelineFeed>("GET", `/api/pipeline-feed${query}`, undefined, { cacheMs: 1_500 });
+  },
+  episodePipelinePreview: (id: string, resplitPolicy: "continue" | "rebuild" = "continue") =>
+    call<{
+      preview: {
+        audit: NonNullable<EpisodePipeline["resumeAudit"]>;
+        stage: EpisodePipeline["stage"];
+        stageLabel: string;
+        progress: number;
+        message: string;
+      };
+    }>("GET", `/api/episodes/${id}/pipeline/preview?resplitPolicy=${resplitPolicy}`),
+  startEpisodePipeline: (id: string, body: {
+    textProfileId: string; imageProfileId: string; videoProfileId: string;
+    jimengModel: "Seedance 2.0 mini" | "Seedance 2.5";
+    minSeconds?: number; maxSeconds?: number; targetSeconds?: number;
+    resplitPolicy?: "continue" | "rebuild";
+    finishTarget?: "subtitled-final"; assemblyMode?: "safe-auto"; autoSubtitles?: true;
+    videoIdentityQcEnabled?: boolean;
+    autoReviewEnabled?: boolean;
+    reviewProfileId?: string;
+  }) => call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/start`, body),
+  pauseEpisodePipeline: (id: string) =>
+    call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/pause`),
+  cancelEpisodePipeline: (id: string) =>
+    call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/cancel`),
+  resumeEpisodePipeline: (id: string) =>
+    call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/resume`),
+  resetEpisodePipeline: (id: string, body: {
+    mode: "current-shots" | "from-script";
+    reason?: string;
+    config?: Partial<EpisodePipeline["config"]> & { videoProfileId?: string; jimengModel?: "Seedance 2.0 mini" | "Seedance 2.5" };
+  }) => call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/reset`, body),
+  updateEpisode: (id: string, patch: { title?: string; code?: string; ord?: number; synopsis?: string; sourceScript?: string }) =>
+    call<{ episode: Episode }>("PATCH", `/api/episodes/${id}`, patch),
+  createShot: (episodeId: string, title: string) =>
+    call<{ shot: Shot }>("POST", `/api/episodes/${episodeId}/shots`, { title }),
+  shot: (id: string) => call<{
+    shot: Shot; assets: Asset[]; references: ShotReference[];
+    assetRefs: ShotAssetRef[]; rejections: Rejection[]; remediations: RejectionRemediationCycle[]; jobs: Job[];
+    dramaAspect: string; dramaTitle: string; dramaFaceGridEnabled: boolean;
+  }>("GET", `/api/shots/${id}`, undefined, { cacheMs: 3_000 }),
+  mountPreview: (episodeId: string, body: { profileId?: string } = {}) =>
+    call<{ plan: EpisodeMountPlan }>("POST", `/api/episodes/${episodeId}/mount-assets/preview`, body),
+  queueCodexMount: (episodeId: string, body: { profileId?: string }) =>
+    call<{ job: Job }>("POST", `/api/episodes/${episodeId}/mount-assets/codex`, body),
+  codexMountTask: (episodeId: string, jobId: string) =>
+    call<CodexMountTask>("GET", `/api/episodes/${episodeId}/mount-assets/codex/${jobId}`),
+  mountApply: (episodeId: string, plan: EpisodeMountPlan) =>
+    call<{ result: { createdItems: number; addedRefs: number; createdUids: string[]; skipped: { shotCode: string; name: string; reason: string }[] } }>(
+      "POST", `/api/episodes/${episodeId}/mount-assets/apply`, { plan },
+    ),
+  writePrompt: (shotId: string, target: "keyframe" | "video", profileId?: string, videoModel?: string, videoProfileId?: string) =>
+    call<WrittenPrompt>("POST", `/api/shots/${shotId}/write-prompt`, { target, profileId, videoModel, videoProfileId }),
+  queueCodexPrompt: (shotId: string, target: "keyframe" | "video", profileId?: string, videoModel?: string, videoProfileId?: string) =>
+    call<{ job: Job }>("POST", `/api/shots/${shotId}/write-prompt/codex`, { target, profileId, videoModel, videoProfileId }),
+  codexPromptTask: (shotId: string, jobId: string) =>
+    call<CodexPromptTask>("GET", `/api/shots/${shotId}/write-prompt/codex/${jobId}`),
+  addShotAssetRef: (shotId: string, body: { itemId: string; role: string }) =>
+    call<{ ref: ShotAssetRef }>("POST", `/api/shots/${shotId}/asset-refs`, body),
+  removeShotAssetRef: (shotId: string, refId: string) =>
+    call<{ ok: boolean }>("DELETE", `/api/shots/${shotId}/asset-refs/${refId}`),
+  updateShot: (id: string, patch: Partial<Shot> & { remediationId?: string }) => call<{ shot: Shot; remediation?: RejectionRemediationCycle }>("PATCH", `/api/shots/${id}`, patch),
+  generate: (shotId: string, body: { capability: string; profileId?: string; prompt?: string; options?: Record<string, unknown> }) =>
+    call<{ job: Job; referencePacking?: ReferencePackingPreview }>("POST", `/api/shots/${shotId}/generate`, body),
+  referencePacking: (shotId: string, capability: "image" | "video", profileId?: string, model?: string) => {
+    const query = new URLSearchParams({ capability });
+    if (profileId) query.set("profileId", profileId);
+    if (model) query.set("model", model);
+    return call<ReferencePackingResponse>("GET", `/api/shots/${shotId}/reference-packing?${query.toString()}`);
+  },
+  jobs: (targetId?: string, limit = 50, scope: "all" | "active" | "completed" = "all", dramaId?: string) => {
+    const query = new URLSearchParams({ limit: String(limit) });
+    if (targetId) query.set("targetId", targetId);
+    if (dramaId) query.set("dramaId", dramaId);
+    if (scope !== "all") query.set("scope", scope);
+    return call<{ jobs: Job[] }>("GET", `/api/jobs?${query.toString()}`);
+  },
+  job: (id: string) => call<{ job: Job }>("GET", `/api/jobs/${id}`),
+  cancelJob: (id: string) => call<{ job: Job }>("POST", `/api/jobs/${id}/cancel`),
+  prioritizeJob: (id: string, pinned: boolean) => call<{ job: Job }>("POST", `/api/jobs/${id}/priority`, { pinned }),
+  jimengBrowserTask: (id: string) =>
+    call<{ pending: boolean; task: JimengBrowserTask | null; queuePosition: number | null; queueDepth: number | null }>("GET", `/api/browser-automation/jimeng/tasks/${id}`),
+  resolveJimengManualTask: (id: string, assetId: string) =>
+    call<{ ok: boolean; task: JimengBrowserTask; job: Job; asset: Asset; pipeline: EpisodePipeline | null; duplicate: boolean }>(
+      "POST",
+      `/api/browser-automation/jimeng/tasks/${id}/resolve-manual`,
+      { assetId },
+    ),
+  pauseJimengTask: (id: string) =>
+    call<{ ok: boolean; task: JimengBrowserTask }>("POST", `/api/browser-automation/jimeng/tasks/${id}/pause`),
+  resumeJimengTask: (id: string) =>
+    call<{ ok: boolean; task: JimengBrowserTask }>("POST", `/api/browser-automation/jimeng/tasks/${id}/resume`),
+  cancelJimengTask: (id: string, reason?: string) =>
+    call<{ ok: boolean; task: JimengBrowserTask; job: Job | null }>("POST", `/api/browser-automation/jimeng/tasks/${id}/cancel`, { reason }),
+  selectAsset: (shotId: string, assetId: string) =>
+    call<{ ok: boolean }>("POST", `/api/shots/${shotId}/assets/${assetId}/select`),
+  runVideoIdentityQc: (shotId: string, assetId: string, force = false) =>
+    call<{ qc: VideoIdentityQc }>("POST", `/api/shots/${shotId}/assets/${assetId}/identity-qc`, { force }),
+  runKeyframeImageQc: (shotId: string, assetId: string, force = false) =>
+    call<{ qc: KeyframeImageQc }>("POST", `/api/shots/${shotId}/assets/${assetId}/keyframe-qc`, { force }),
+  rejectShotAsset: (shotId: string, assetId: string, reason: string, profileId?: string) =>
+    call<{ rejection: Rejection; remediation: RejectionRemediationResult | null; remediationSkipped?: string | null }>(
+      "POST", `/api/shots/${shotId}/assets/${assetId}/reject`, { reason, profileId },
+    ),
+  retryRejectionRemediation: (shotId: string, profileId?: string) =>
+    call<{ remediation: Extract<RejectionRemediationResult, { job: Job }> }>(
+      "POST", `/api/shots/${shotId}/rejection-remediation/retry`, { profileId },
+    ),
+  profiles: () => call<{ profiles: Profile[] }>("GET", "/api/profiles", undefined, { cacheMs: 15_000 }),
+  costs: () => call<{ summary: CostSummary }>("GET", "/api/costs"),
+  updateProfile: (id: string, patch: Partial<Profile>) =>
+    call<{ profile: Profile; health: ProfileHealth }>("PATCH", `/api/profiles/${id}`, patch),
+  setProfileSecret: (id: string, value: string) =>
+    call<{ health: ProfileHealth }>("PUT", `/api/profiles/${id}/secret`, { value }),
+  clearProfileSecret: (id: string) =>
+    call<{ health: ProfileHealth }>("DELETE", `/api/profiles/${id}/secret`),
+  testConnection: (body: { adapter: string; profileId?: string; config?: Record<string, unknown>; secret?: string; capability?: string }) =>
+    call<{ result: TestConnectionResult }>("POST", "/api/profiles/test-connection", body),
+  createProfile: (body: Record<string, unknown>) =>
+    call<{ profile: Profile }>("POST", "/api/profiles", body),
+  deleteProfile: (id: string) =>
+    call<{ deleted: { id: string; label: string } }>("DELETE", `/api/profiles/${id}`),
+  uploadImage: async (file: File, shotId: string) => {
+    const form = new FormData();
+    form.set("file", file);
+    form.set("shotId", shotId);
+    const res = await fetch("/api/uploads", { method: "POST", body: form });
+    const parsed = (await res.json()) as { ok?: boolean; asset?: Asset; error?: { message: string } };
+    if (!res.ok || parsed.ok === false) throw new Error(parsed.error?.message ?? "上传失败");
+    getCache.clear();
+    return parsed.asset!;
+  },
+  uploadShotVideo: async (shotId: string, file: File, select = true) => {
+    const form = new FormData();
+    form.set("file", file);
+    form.set("select", select ? "true" : "false");
+    const res = await fetch(`/api/shots/${shotId}/video-uploads`, { method: "POST", body: form });
+    const parsed = (await res.json()) as { ok?: boolean; asset?: Asset; duplicate?: boolean; error?: { message: string } };
+    if (!res.ok || parsed.ok === false) throw new Error(parsed.error?.message ?? "视频回传失败");
+    getCache.clear();
+    return { asset: parsed.asset!, duplicate: Boolean(parsed.duplicate) };
+  },
+  references: (shotId: string) =>
+    call<{ references: ShotReference[] }>("GET", `/api/shots/${shotId}/references`, undefined, { cacheMs: 3_000 }),
+  addReference: (shotId: string, body: { assetId: string; role: string; label?: string }) =>
+    call<{ reference: ShotReference }>("POST", `/api/shots/${shotId}/references`, body),
+  removeReference: (shotId: string, refId: string) =>
+    call<{ ok: boolean }>("DELETE", `/api/shots/${shotId}/references/${refId}`),
+  episodeCognition: (episodeId: string) =>
+    call<CharacterCognitionResponse>("GET", `/api/episodes/${episodeId}/cognition`),
+  buildEpisodeCognition: (episodeId: string, enabled = true) =>
+    call<CharacterCognitionResponse & { safety: string }>(
+      "POST", `/api/episodes/${episodeId}/cognition/plan`, { enabled, applyToShots: true },
+    ),
+  resplitPreview: (episodeId: string, body: { minSeconds: number; maxSeconds: number; targetSeconds?: number; profileId?: string; narrativeEnhancement?: boolean }) =>
+    call<{ plan: ResplitPlan; current: { shots: number; codes: string[] } }>(
+      "POST", `/api/episodes/${episodeId}/resplit/preview`, body,
+    ),
+  queueCodexResplit: (episodeId: string, body: { minSeconds: number; maxSeconds: number; targetSeconds?: number; profileId?: string; narrativeEnhancement?: boolean }) =>
+    call<{ job: Job }>("POST", `/api/episodes/${episodeId}/resplit/codex`, body),
+  codexResplitTask: (episodeId: string, jobId: string) =>
+    call<CodexResplitTask>("GET", `/api/episodes/${episodeId}/resplit/codex/${jobId}`),
+  resplitApply: (episodeId: string, body: {
+    minSeconds: number; maxSeconds: number; targetSeconds?: number;
+    profileId?: string; narrativeEnhancement?: boolean; plan?: ResplitPlan; force?: boolean;
+  }) =>
+    call<
+      | { applied: true; result: { created: number; removed: number; detachedAssets?: number }; shots: Shot[] }
+      | { applied: false; blocked: ReplaceBlocked | null; message: string }
+    >("POST", `/api/episodes/${episodeId}/resplit/apply`, body),
+  profilesByCapability: (capability: string) =>
+    call<{ profiles: Profile[] }>("GET", `/api/profiles?capability=${capability}`, undefined, { cacheMs: 15_000 }),
+  assetItems: (dramaId: string, filter?: { kind?: string; category?: string; itemType?: string; status?: string }) => {
+    const q = new URLSearchParams({ dramaId });
+    if (filter?.kind) q.set("kind", filter.kind);
+    if (filter?.category) q.set("category", filter.category);
+    if (filter?.itemType) q.set("itemType", filter.itemType);
+    if (filter?.status) q.set("status", filter.status);
+    return call<{ items: AssetItem[] }>("GET", `/api/asset-items?${q}`, undefined, { cacheMs: 5_000 });
+  },
+  assetItem: (id: string) =>
+    call<{
+      item: AssetItem; dependencies: AssetDependency[]; candidates: AssetCandidate[];
+      rejections: Rejection[]; events: AssetEvent[];
+      referencedBy: { shotId: string; code: string; title: string; role: string }[];
+      generation: { ok: boolean; error?: string; references?: { role: string; path: string }[] };
+      preparationWorkflow: null | {
+        required: true; status: "brief-required" | "brief-approved";
+        createdAt: string; approvedAt?: string; approvedBy?: string; profileLabel?: string;
+      };
+      isolationBlock: string;
+    }>("GET", `/api/asset-items/${id}`),
+  createAssetItem: (body: Record<string, unknown>) =>
+    call<{ item: AssetItem }>("POST", "/api/asset-items", body),
+  updateAssetItem: (id: string, body: Record<string, unknown>) =>
+    call<{ item: AssetItem }>("PATCH", `/api/asset-items/${id}`, body),
+  deleteAssetItem: (id: string) => call<{ ok: boolean }>("DELETE", `/api/asset-items/${id}`),
+  addDependency: (id: string, body: { dependsOnId: string; role?: string }) =>
+    call<{ dependency: AssetDependency }>("POST", `/api/asset-items/${id}/dependencies`, body),
+  removeDependency: (id: string, depId: string) =>
+    call<{ ok: boolean }>("DELETE", `/api/asset-items/${id}/dependencies/${depId}`),
+  generateAssetItem: (id: string, body: { profileId?: string; autoApprove?: boolean }) =>
+    call<{ job?: Job; avoidCount?: number; referenceCount?: number; referencePacking?: ReferencePackingPreview; error?: { message: string }; missing?: unknown[] }>(
+      "POST", `/api/asset-items/${id}/generate`, body,
+    ),
+  designAssetBrief: (id: string, profileId?: string) =>
+    call<
+      | { mode: "immediate"; result: AssetDesignBrief; autoApproved?: boolean }
+      | { mode: "background"; job: Job }
+    >("POST", `/api/asset-items/${id}/design-brief`, { profileId, autoApprove: true }),
+  assetBriefTask: (id: string, jobId: string) =>
+    call<AssetBriefTask>("GET", `/api/asset-items/${id}/design-brief/${jobId}`),
+  approveAssetItem: (id: string, assetId: string) =>
+    call<{ item: AssetItem }>("POST", `/api/asset-items/${id}/approve`, { assetId }),
+  unapproveAssetItem: (id: string, reason: string) =>
+    call<{ item: AssetItem }>("POST", `/api/asset-items/${id}/unapprove`, { reason }),
+  rejectAssetItem: (id: string, assetId: string, reason: string) =>
+    call<{ rejection: Rejection }>("POST", `/api/asset-items/${id}/reject`, { assetId, reason }),
+  resolveRejection: (id: string, resolved: boolean) =>
+    call<{ ok: boolean }>("PATCH", `/api/rejections/${id}`, { resolved }),
+  deleteRejection: (id: string) => call<{ ok: boolean }>("DELETE", `/api/rejections/${id}`),
+  assemblyCandidates: (dramaId?: string) => call<{ candidates: AssemblyCandidate[] }>("GET", `/api/assemblies/candidates${dramaId ? `?dramaId=${encodeURIComponent(dramaId)}` : ""}`),
+  assemblies: (dramaId?: string) => call<{ assemblies: AssemblySummary[] }>("GET", `/api/assemblies${dramaId ? `?dramaId=${encodeURIComponent(dramaId)}` : ""}`),
+  createAssembly: (episodeId: string) => call<{ assembly: AssemblyDetail }>("POST", "/api/assemblies", { episodeId }),
+  assembly: (id: string) => call<{ assembly: AssemblyDetail }>("GET", `/api/assemblies/${id}`),
+  saveAssembly: (id: string, body: { title?: string; clips?: AssemblyClip[]; excludedShotIds?: string[]; historyReason?: string }) =>
+    call<{ assembly: AssemblyDetail }>("PATCH", `/api/assemblies/${id}`, body),
+  removeAssemblyClipRange: (id: string, clipId: string, body: { startSourceMs: number; endSourceMs: number; confirmSpeech?: boolean }) =>
+    call<{
+      applied: boolean; requiresConfirmation: boolean; assembly?: AssemblyDetail;
+      conflicts: AssemblySpeechConflict[]; removedDurationMs: number; mode?: "head" | "tail" | "middle";
+    }>("POST", `/api/assemblies/${id}/clips/${clipId}/remove-range`, body),
+  splitAssemblyClip: (id: string, clipId: string, atSourceMs: number) =>
+    call<{ assembly: AssemblyDetail; leftClipId: string; rightClipId: string; splitSourceMs: number }>("POST", `/api/assemblies/${id}/clips/${clipId}/split`, { atSourceMs }),
+  deleteAssemblyClip: (id: string, clipId: string) =>
+    call<{ assembly: AssemblyDetail; removedClipId: string; removedDurationMs: number; removedLastShotFragment: boolean; nextSelectedClipId: string | null }>("DELETE", `/api/assemblies/${id}/clips/${clipId}`),
+  undoAssembly: (id: string) =>
+    call<{ assembly: AssemblyDetail; undoneReason: string }>("POST", `/api/assemblies/${id}/undo`, {}),
+  autoTrimAssembly: (id: string) => call<{ assembly: AssemblyDetail; changes: { clipId: string; reasons: string[] }[] }>("POST", `/api/assemblies/${id}/auto-trim`),
+  resyncAssembly: (id: string) => call<{ assembly: AssemblyDetail }>("POST", `/api/assemblies/${id}/resync`),
+  qcAssembly: (id: string) => call<{ report: AssemblyQcReport; assembly: AssemblyDetail }>("POST", `/api/assemblies/${id}/qc`),
+  renderAssembly: (id: string) => call<{ render: AssemblyRender }>("POST", `/api/assemblies/${id}/render`),
+  assemblyRenders: (id: string) => call<{ renders: AssemblyRender[] }>("GET", `/api/assemblies/${id}/renders`),
+  assemblySubtitles: (id: string) => call<{ track: AssemblySubtitleTrack | null }>("GET", `/api/assemblies/${id}/subtitles`),
+  assemblySubtitleFeed: (limit = 50, dramaId?: string) => call<{ tracks: AssemblySubtitleFeedItem[] }>("GET", `/api/assembly-subtitles?limit=${limit}${dramaId ? `&dramaId=${encodeURIComponent(dramaId)}` : ""}`),
+  generateAssemblySubtitles: (id: string, renderId?: string) =>
+    call<{ track: AssemblySubtitleTrack }>("POST", `/api/assemblies/${id}/subtitles/generate`, { renderId }),
+  saveAssemblySubtitles: (id: string, body: { cues: AssemblySubtitleCue[]; style: AssemblySubtitleStyle }) =>
+    call<{ track: AssemblySubtitleTrack }>("PATCH", `/api/assemblies/${id}/subtitles`, body),
+  renderAssemblySubtitles: (id: string) =>
+    call<{ track: AssemblySubtitleTrack }>("POST", `/api/assemblies/${id}/subtitles/render`, {}),
+  prioritizeAssemblySubtitle: (id: string, pinned: boolean) =>
+    call<{ track: AssemblySubtitleTrack }>("POST", `/api/assembly-subtitles/${id}/priority`, { pinned }),
+  assemblyAiMessages: (id: string) => call<{ messages: AssemblyAiMessage[] }>("GET", `/api/assemblies/${id}/ai-messages`),
+  askAssemblyAdvisor: (id: string, message: string, profileId?: string) =>
+    call<{ answer: AssemblyAdvisorAnswer; profileLabel?: string; messages: AssemblyAiMessage[] }>("POST", `/api/assemblies/${id}/ai-ask`, { message, profileId }),
+  runAssemblyDirector: (id: string, profileId?: string) =>
+    call<{ assembly: AssemblyDetail; summary: SafeDirectorRunSummary; messages: AssemblyAiMessage[] }>("POST", `/api/assemblies/${id}/director-run`, { profileId }),
+  assemblyRenderFeed: (limit = 50, dramaId?: string) => call<{ renders: AssemblyRenderFeedItem[] }>("GET", `/api/assembly-renders?limit=${limit}${dramaId ? `&dramaId=${encodeURIComponent(dramaId)}` : ""}`),
+  assemblyRender: (id: string) => call<{ render: AssemblyRender }>("GET", `/api/assembly-renders/${id}`),
+  prioritizeAssemblyRender: (id: string, pinned: boolean) =>
+    call<{ render: AssemblyRender }>("POST", `/api/assembly-renders/${id}/priority`, { pinned }),
+  distributionChannels: (dramaId: string) =>
+    call<{ channels: DistributionChannel[] }>("GET", `/api/distribution/channels?dramaId=${encodeURIComponent(dramaId)}`),
+  updateDistributionChannel: (dramaId: string, platform: DistributionPlatform, body: { accountLabel?: string; enabled?: boolean; config?: Record<string, unknown> }) =>
+    call<{ channel: DistributionChannel }>("PATCH", `/api/distribution/channels/${platform}?dramaId=${encodeURIComponent(dramaId)}`, body),
+  distributionCandidates: (dramaId: string, platform: DistributionPlatform = "kuaishou") =>
+    call<{ candidates: DistributionCandidate[] }>("GET", `/api/distribution/candidates?dramaId=${encodeURIComponent(dramaId)}&platform=${platform}`),
+  distributionTasks: (dramaId?: string, platform?: DistributionPlatform) =>
+    call<{ tasks: DistributionTask[] }>("GET", `/api/distribution/tasks?${dramaId ? `dramaId=${encodeURIComponent(dramaId)}&` : ""}${platform ? `platform=${platform}` : ""}`),
+  createDistributionTask: (body: { dramaId: string; platform: DistributionPlatform; renderId: string }) =>
+    call<{ task: DistributionTask }>("POST", "/api/distribution/tasks", body),
+  updateDistributionTask: (id: string, body: Partial<Pick<DistributionTask, "title" | "description" | "hashtags" | "coverPath" | "coverLandscapePath" | "platformOptions" | "publishMode" | "scheduledAt" | "visibility" | "authorDeclaration" | "collectionName" | "interaction">>) =>
+    call<{ task: DistributionTask }>("PATCH", `/api/distribution/tasks/${id}`, body),
+  distributionTaskAction: (id: string, action: "prepare-assisted" | "manual-published" | "manual-rejected" | "manual-needs-revision" | "queue-prepare" | "preparing" | "prepared" | "confirm-publish" | "publishing" | "reconcile-manual" | "reconciling" | "platform-reviewing" | "platform-scheduled" | "published" | "rejected" | "needs-revision" | "failed" | "reset-remote-deleted" | "cancel" | "pin" | "unpin", detail: Record<string, unknown> = {}) =>
+    call<{ task: DistributionTask }>("POST", `/api/distribution/tasks/${id}/actions/${action}`, detail),
+  referenceHost: () => call<{ config: ReferenceHostConfig }>("GET", "/api/reference-host"),
+  saveReferenceHost: (config: ReferenceHostConfig) =>
+    call<{ config: ReferenceHostConfig }>("PUT", "/api/reference-host", config),
+  probeReferenceHost: () =>
+    call<{ result: ReferenceHostProbe }>("POST", "/api/reference-host/probe"),
+  previewEpisodeImport: (dramaId: string, document: unknown, options: { createShots: boolean }) =>
+    call<{ preview: ImportPreview }>("POST", `/api/dramas/${dramaId}/import/episodes/preview`, { document, options }),
+  importEpisodes: (dramaId: string, document: unknown, options: { createShots: boolean }) =>
+    call<{ result: ImportResult; episodes: Episode[] }>("POST", `/api/dramas/${dramaId}/import/episodes`, { document, options }),
+};

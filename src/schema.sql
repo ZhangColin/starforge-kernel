@@ -1,0 +1,560 @@
+PRAGMA foreign_keys = ON;
+
+-- 三级结构：漫剧 → 剧集 → 分镜
+CREATE TABLE IF NOT EXISTS dramas (
+  id          TEXT PRIMARY KEY,
+  title       TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  engine_preferences_json TEXT NOT NULL DEFAULT '{}',
+  production_contract_json TEXT NOT NULL DEFAULT '{}',
+  production_contract_version INTEGER NOT NULL DEFAULT 1,
+  production_contract_hash TEXT NOT NULL DEFAULT '',
+  template_source_drama_id TEXT,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS episodes (
+  id         TEXT PRIMARY KEY,
+  drama_id   TEXT NOT NULL REFERENCES dramas(id) ON DELETE CASCADE,
+  code       TEXT NOT NULL,
+  title      TEXT NOT NULL,
+  ord        INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (drama_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS shots (
+  id              TEXT PRIMARY KEY,
+  episode_id      TEXT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  code            TEXT NOT NULL,
+  title           TEXT NOT NULL,
+  ord             INTEGER NOT NULL,
+  duration_ms     INTEGER NOT NULL DEFAULT 5000,
+  prompt          TEXT NOT NULL DEFAULT '',
+  negative_prompt TEXT NOT NULL DEFAULT '',
+  keyframe_prompt TEXT NOT NULL DEFAULT '',
+  keyframe_panels_json TEXT NOT NULL DEFAULT '[]',
+  video_prompt    TEXT NOT NULL DEFAULT '',
+  video_prompt_model TEXT NOT NULL DEFAULT '',
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  UNIQUE (episode_id, code)
+);
+
+-- 人物认知系统：与既有分镜、提示词和媒体产物解耦。
+-- 档案记录“观众应如何记住角色”，剧集计划记录本集认知节奏，台账累计熟悉度。
+CREATE TABLE IF NOT EXISTS character_cognition_profiles (
+  id                    TEXT PRIMARY KEY,
+  drama_id              TEXT NOT NULL REFERENCES dramas(id) ON DELETE CASCADE,
+  character_name        TEXT NOT NULL,
+  asset_item_id         TEXT,
+  role_tier             TEXT NOT NULL DEFAULT 'supporting',
+  identity_hook         TEXT NOT NULL DEFAULT '',
+  voice_hook            TEXT NOT NULL DEFAULT '',
+  behavior_hook         TEXT NOT NULL DEFAULT '',
+  relationship_hook     TEXT NOT NULL DEFAULT '',
+  first_episode_ord     INTEGER,
+  source_json           TEXT NOT NULL DEFAULT '{}',
+  created_at            TEXT NOT NULL,
+  updated_at            TEXT NOT NULL,
+  UNIQUE (drama_id, character_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_character_cognition_profiles_drama
+  ON character_cognition_profiles (drama_id, role_tier, character_name);
+
+CREATE TABLE IF NOT EXISTS episode_cognition_plans (
+  id          TEXT PRIMARY KEY,
+  episode_id  TEXT NOT NULL UNIQUE REFERENCES episodes(id) ON DELETE CASCADE,
+  enabled     INTEGER NOT NULL DEFAULT 0,
+  version     TEXT NOT NULL DEFAULT 'character-cognition-v1',
+  source_hash TEXT NOT NULL DEFAULT '',
+  plan_json   TEXT NOT NULL DEFAULT '{}',
+  qc_json     TEXT NOT NULL DEFAULT '{}',
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS character_familiarity_ledger (
+  id                 TEXT PRIMARY KEY,
+  drama_id           TEXT NOT NULL REFERENCES dramas(id) ON DELETE CASCADE,
+  episode_id         TEXT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  character_name     TEXT NOT NULL,
+  familiarity_before REAL NOT NULL DEFAULT 0,
+  familiarity_after  REAL NOT NULL DEFAULT 0,
+  exposure_count     INTEGER NOT NULL DEFAULT 0,
+  evidence_json      TEXT NOT NULL DEFAULT '[]',
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL,
+  UNIQUE (episode_id, character_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_character_familiarity_drama
+  ON character_familiarity_ledger (drama_id, character_name, episode_id);
+
+-- 供应商组合：配置 + 传递模式，二者作为一套组合保存
+CREATE TABLE IF NOT EXISTS provider_profiles (
+  id            TEXT PRIMARY KEY,
+  label         TEXT NOT NULL,
+  capability    TEXT NOT NULL,
+  adapter       TEXT NOT NULL,
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  priority      INTEGER NOT NULL DEFAULT 100,
+  config_json   TEXT NOT NULL DEFAULT '{}',
+  secret_ref    TEXT,
+  transfer_json TEXT NOT NULL DEFAULT '{}',
+  features_json TEXT NOT NULL DEFAULT '{}',
+  pricing_json  TEXT,
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_provider_profiles_capability
+  ON provider_profiles (capability, enabled, priority);
+
+-- 记录用户主动删除过的默认组合。否则服务重启时默认种子会把它再次创建。
+CREATE TABLE IF NOT EXISTS provider_profile_tombstones (
+  id         TEXT PRIMARY KEY,
+  deleted_at TEXT NOT NULL
+);
+
+-- 任务：固化 profile 快照，保证历史可复现
+CREATE TABLE IF NOT EXISTS jobs (
+  id                    TEXT PRIMARY KEY,
+  drama_id              TEXT REFERENCES dramas(id) ON DELETE CASCADE,
+  capability            TEXT NOT NULL,
+  profile_id            TEXT NOT NULL,
+  profile_snapshot_json TEXT NOT NULL,
+  target_type           TEXT NOT NULL,
+  target_id             TEXT NOT NULL,
+  input_json            TEXT NOT NULL,
+  status                TEXT NOT NULL,
+  attempt               INTEGER NOT NULL DEFAULT 0,
+  remote_task_id        TEXT,
+  progress              REAL,
+  output_json           TEXT,
+  error_json            TEXT,
+  cost_micros           INTEGER NOT NULL DEFAULT 0,
+  priority              INTEGER NOT NULL DEFAULT 0,
+  prioritized_at        TEXT,
+  created_at            TEXT NOT NULL,
+  started_at            TEXT,
+  finished_at           TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status, created_at);
+-- idx_jobs_drama_status 由 db.ts 在旧库补齐 drama_id 后创建，避免旧版本启动时
+-- schema.sql 先于轻量迁移执行而报 "no such column: drama_id"。
+
+-- 剧集级持久化流水线：从原始剧本一直推进到安全总装与字幕成片。
+-- 业务检查点和正在等待的 job 都落库，关闭页面或重启内核后仍可续跑。
+CREATE TABLE IF NOT EXISTS episode_pipelines (
+  id             TEXT PRIMARY KEY,
+  episode_id     TEXT NOT NULL UNIQUE REFERENCES episodes(id) ON DELETE CASCADE,
+  run_id         TEXT NOT NULL DEFAULT '',
+  status         TEXT NOT NULL DEFAULT 'paused', -- running | paused | attention | completed
+  stage          TEXT NOT NULL DEFAULT 'resplit',
+  config_json    TEXT NOT NULL DEFAULT '{}',
+  state_json     TEXT NOT NULL DEFAULT '{}',
+  active_job_id  TEXT REFERENCES jobs(id),
+  progress       REAL NOT NULL DEFAULT 0,
+  message        TEXT NOT NULL DEFAULT '',
+  error_json     TEXT,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL,
+  started_at     TEXT,
+  finished_at    TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_episode_pipelines_status
+  ON episode_pipelines (status, updated_at);
+
+-- 每次“重置自动化”先保存完整快照。当前表仍只保留每集一个活动流水线，
+-- 历史运行代次在这里只读留档，避免重跑时抹掉错误、总装引用和审计证据。
+CREATE TABLE IF NOT EXISTS episode_pipeline_archives (
+  id            TEXT PRIMARY KEY,
+  pipeline_id   TEXT NOT NULL,
+  episode_id    TEXT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  run_id        TEXT NOT NULL,
+  reset_mode    TEXT NOT NULL,
+  reason        TEXT NOT NULL DEFAULT '',
+  snapshot_json TEXT NOT NULL DEFAULT '{}',
+  created_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_episode_pipeline_archives_episode
+  ON episode_pipeline_archives (episode_id, created_at DESC);
+
+-- 产物
+CREATE TABLE IF NOT EXISTS assets (
+  id          TEXT PRIMARY KEY,
+  drama_id    TEXT REFERENCES dramas(id) ON DELETE CASCADE,
+  job_id      TEXT REFERENCES jobs(id),
+  shot_id     TEXT REFERENCES shots(id) ON DELETE CASCADE,
+  kind        TEXT NOT NULL,
+  mime        TEXT NOT NULL DEFAULT '',
+  path        TEXT NOT NULL,
+  bytes       INTEGER NOT NULL DEFAULT 0,
+  width       INTEGER,
+  height      INTEGER,
+  duration_ms INTEGER,
+  sha256      TEXT NOT NULL DEFAULT '',
+  selected    INTEGER NOT NULL DEFAULT 0,
+  created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_assets_shot ON assets (shot_id, kind, created_at);
+
+-- 视频人物身份 QC：基于真实首/中/尾帧和正式人物资产做独立审计。
+CREATE TABLE IF NOT EXISTS video_identity_qc (
+  asset_id     TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+  shot_id      TEXT NOT NULL REFERENCES shots(id) ON DELETE CASCADE,
+  status       TEXT NOT NULL DEFAULT 'pending', -- pending | running | passed | failed | error
+  report_json  TEXT NOT NULL DEFAULT '{}',
+  error_json   TEXT,
+  profile_id   TEXT NOT NULL DEFAULT '',
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL,
+  finished_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_video_identity_qc_shot
+  ON video_identity_qc (shot_id, status, updated_at DESC);
+
+-- 关键帧候选图 QC：每一张候选独立留档，避免把最后一次审核结果写回整条分镜后
+-- 无法区分哪张通过、哪张失败。warning 表示硬门禁通过但仍有构图类提醒。
+CREATE TABLE IF NOT EXISTS keyframe_image_qc (
+  asset_id        TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+  shot_id         TEXT NOT NULL REFERENCES shots(id) ON DELETE CASCADE,
+  status          TEXT NOT NULL DEFAULT 'pending', -- pending | running | passed | warning | failed | error
+  report_json     TEXT NOT NULL DEFAULT '{}',
+  error_json      TEXT,
+  references_json TEXT NOT NULL DEFAULT '[]',
+  profile_id      TEXT NOT NULL DEFAULT '',
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  finished_at     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_keyframe_image_qc_shot
+  ON keyframe_image_qc (shot_id, status, updated_at DESC);
+
+-- 分镜参考资产
+CREATE TABLE IF NOT EXISTS shot_references (
+  id         TEXT PRIMARY KEY,
+  shot_id    TEXT NOT NULL REFERENCES shots(id) ON DELETE CASCADE,
+  role       TEXT NOT NULL,
+  label      TEXT NOT NULL DEFAULT '',
+  asset_id   TEXT REFERENCES assets(id),
+  created_at TEXT NOT NULL
+);
+-- 应用级设置（键值），例如参考图外链（图床）配置
+CREATE TABLE IF NOT EXISTS app_settings (
+  key        TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL DEFAULT '{}',
+  updated_at TEXT NOT NULL
+);
+
+-- ── 资产库 ────────────────────────────────────────────────────────
+-- 资产条目：一个"可生成、可批准、可复用"的视觉锚点
+CREATE TABLE IF NOT EXISTS asset_items (
+  id                TEXT PRIMARY KEY,
+  drama_id          TEXT,                     -- NULL = 全局共享（视觉母系统）
+  kind              TEXT NOT NULL,            -- character | location | prop | visual-system
+  category          TEXT NOT NULL DEFAULT '', -- 三级业务分类：主要角色/核心场景/关键道具等
+  entity_code       TEXT NOT NULL DEFAULT '',
+  entity_name       TEXT NOT NULL,
+  item_type         TEXT NOT NULL,            -- identity-face | stage-outfit | location-master | prop-master | style-master
+  variant           TEXT NOT NULL DEFAULT 'A',
+  seq               INTEGER NOT NULL DEFAULT 0,
+  uid               TEXT NOT NULL DEFAULT '', -- 展示用：P-XX-A-06，系统生成可改
+  title             TEXT NOT NULL,
+  prompt            TEXT NOT NULL DEFAULT '',
+  negative_prompt   TEXT NOT NULL DEFAULT '',
+  aspect_ratio      TEXT NOT NULL DEFAULT '2:3',
+  spec_json         TEXT NOT NULL DEFAULT '{}',
+  status            TEXT NOT NULL DEFAULT 'draft', -- draft|generating|generated|approved|archived
+  approved_asset_id TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_asset_items_drama ON asset_items (drama_id, kind, status);
+-- UID 是创作项目内的可读编号；内部稳定身份始终使用 asset_items.id。
+-- 不同漫剧可以拥有相同的 P-XX-A-06，避免第二部剧被第一部剧的编号占用。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_asset_items_drama_uid
+  ON asset_items (drama_id, uid) WHERE drama_id IS NOT NULL AND uid <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_asset_items_shared_uid
+  ON asset_items (uid) WHERE drama_id IS NULL AND uid <> '';
+
+-- 依赖：生成下游前必须已有上游，且（required 时）必须已批准
+CREATE TABLE IF NOT EXISTS asset_dependencies (
+  id            TEXT PRIMARY KEY,
+  item_id       TEXT NOT NULL REFERENCES asset_items(id) ON DELETE CASCADE,
+  depends_on_id TEXT NOT NULL REFERENCES asset_items(id) ON DELETE CASCADE,
+  role          TEXT NOT NULL DEFAULT 'reference',
+  required      INTEGER NOT NULL DEFAULT 1,
+  created_at    TEXT NOT NULL,
+  UNIQUE (item_id, depends_on_id)
+);
+
+-- 驳回：必填理由，未解决的会回流到下次生成的提示词
+CREATE TABLE IF NOT EXISTS asset_rejections (
+  id          TEXT PRIMARY KEY,
+  target_type TEXT NOT NULL,          -- asset-item | shot
+  target_id   TEXT NOT NULL,
+  asset_id    TEXT,
+  reason      TEXT NOT NULL,
+  resolved    INTEGER NOT NULL DEFAULT 0,
+  created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_asset_rejections_target
+  ON asset_rejections (target_type, target_id, resolved);
+
+-- 分镜引用资产
+CREATE TABLE IF NOT EXISTS shot_asset_refs (
+  id         TEXT PRIMARY KEY,
+  shot_id    TEXT NOT NULL REFERENCES shots(id) ON DELETE CASCADE,
+  item_id    TEXT NOT NULL REFERENCES asset_items(id) ON DELETE CASCADE,
+  role       TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (shot_id, item_id, role)
+);
+
+-- 数据库级项目边界：前端或 AI 即便传错 ID，也不能把另一部剧的资产挂到当前分镜。
+CREATE TRIGGER IF NOT EXISTS trg_shot_asset_refs_same_drama_insert
+BEFORE INSERT ON shot_asset_refs
+BEGIN
+  SELECT CASE WHEN
+    (SELECT e.drama_id FROM shots s JOIN episodes e ON e.id=s.episode_id WHERE s.id=NEW.shot_id) IS NULL
+    OR (SELECT drama_id FROM asset_items WHERE id=NEW.item_id) IS NULL
+    OR (SELECT e.drama_id FROM shots s JOIN episodes e ON e.id=s.episode_id WHERE s.id=NEW.shot_id)
+       <> (SELECT drama_id FROM asset_items WHERE id=NEW.item_id)
+  THEN RAISE(ABORT, 'CROSS_DRAMA_ASSET_REFERENCE') END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_shot_asset_refs_same_drama_update
+BEFORE UPDATE OF shot_id, item_id ON shot_asset_refs
+BEGIN
+  SELECT CASE WHEN
+    (SELECT e.drama_id FROM shots s JOIN episodes e ON e.id=s.episode_id WHERE s.id=NEW.shot_id) IS NULL
+    OR (SELECT drama_id FROM asset_items WHERE id=NEW.item_id) IS NULL
+    OR (SELECT e.drama_id FROM shots s JOIN episodes e ON e.id=s.episode_id WHERE s.id=NEW.shot_id)
+       <> (SELECT drama_id FROM asset_items WHERE id=NEW.item_id)
+  THEN RAISE(ABORT, 'CROSS_DRAMA_ASSET_REFERENCE') END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_asset_dependencies_same_drama_insert
+BEFORE INSERT ON asset_dependencies
+BEGIN
+  SELECT CASE WHEN
+    (SELECT drama_id FROM asset_items WHERE id=NEW.item_id) IS NULL
+    OR (SELECT drama_id FROM asset_items WHERE id=NEW.depends_on_id) IS NULL
+    OR (SELECT drama_id FROM asset_items WHERE id=NEW.item_id)
+       <> (SELECT drama_id FROM asset_items WHERE id=NEW.depends_on_id)
+  THEN RAISE(ABORT, 'CROSS_DRAMA_ASSET_DEPENDENCY') END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_asset_dependencies_same_drama_update
+BEFORE UPDATE OF item_id, depends_on_id ON asset_dependencies
+BEGIN
+  SELECT CASE WHEN
+    (SELECT drama_id FROM asset_items WHERE id=NEW.item_id) IS NULL
+    OR (SELECT drama_id FROM asset_items WHERE id=NEW.depends_on_id) IS NULL
+    OR (SELECT drama_id FROM asset_items WHERE id=NEW.item_id)
+       <> (SELECT drama_id FROM asset_items WHERE id=NEW.depends_on_id)
+  THEN RAISE(ABORT, 'CROSS_DRAMA_ASSET_DEPENDENCY') END;
+END;
+
+-- 资产事件审计：谁在什么时候把哪一张批成了正式版、又换成了哪一张
+-- 批准本来是最该可追溯的动作，之前却完全没有记录，这里补上。
+CREATE TABLE IF NOT EXISTS asset_events (
+  id               TEXT PRIMARY KEY,
+  item_id          TEXT NOT NULL REFERENCES asset_items(id) ON DELETE CASCADE,
+  action           TEXT NOT NULL,   -- approved | unapproved | rejected | rejection_cancelled | rejection_restored | candidate_deleted
+  asset_id         TEXT,            -- 本次动作针对的候选图
+  previous_asset_id TEXT,           -- 被替换掉的上一张正式版（批准时用）
+  reason           TEXT NOT NULL DEFAULT '',
+  actor            TEXT NOT NULL DEFAULT 'local-user',
+  detail_json      TEXT NOT NULL DEFAULT '{}',
+  created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_asset_events_item ON asset_events (item_id, created_at DESC);
+
+
+-- ── 独立总装模块 ─────────────────────────────────────────────────
+-- 一个剧集对应一份可版本化、非破坏剪辑清单（EDL）。
+CREATE TABLE IF NOT EXISTS assemblies (
+  id            TEXT PRIMARY KEY,
+  episode_id    TEXT NOT NULL UNIQUE REFERENCES episodes(id) ON DELETE CASCADE,
+  title         TEXT NOT NULL,
+  status        TEXT NOT NULL DEFAULT 'draft', -- draft | ready | rendering | rendered | failed
+  canvas_width  INTEGER NOT NULL DEFAULT 834,
+  canvas_height INTEGER NOT NULL DEFAULT 1112,
+  fps           INTEGER NOT NULL DEFAULT 24,
+  edl_json      TEXT NOT NULL DEFAULT '{}',
+  qc_json       TEXT NOT NULL DEFAULT '{}',
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS assembly_renders (
+  id            TEXT PRIMARY KEY,
+  assembly_id   TEXT NOT NULL REFERENCES assemblies(id) ON DELETE CASCADE,
+  status        TEXT NOT NULL DEFAULT 'queued', -- queued | running | succeeded | failed
+  progress      REAL,
+  output_path   TEXT,
+  width         INTEGER,
+  height        INTEGER,
+  duration_ms   INTEGER,
+  source_edl_hash TEXT NOT NULL DEFAULT '',
+  priority      INTEGER NOT NULL DEFAULT 0,
+  prioritized_at TEXT,
+  error_json    TEXT,
+  created_at    TEXT NOT NULL,
+  started_at    TEXT,
+  finished_at   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_assembly_renders_status
+  ON assembly_renders (status, created_at);
+
+-- 总装字幕轨：以分镜结构化对白为底稿，映射到最终 EDL 时间轴。
+-- source_edl_hash 用于发现字幕生成后又修改了剪辑的情况，避免烧录错位字幕。
+CREATE TABLE IF NOT EXISTS assembly_subtitle_tracks (
+  id              TEXT PRIMARY KEY,
+  assembly_id     TEXT NOT NULL UNIQUE REFERENCES assemblies(id) ON DELETE CASCADE,
+  source_render_id TEXT REFERENCES assembly_renders(id) ON DELETE SET NULL,
+  source_edl_hash TEXT NOT NULL DEFAULT '',
+  alignment_mode  TEXT NOT NULL DEFAULT 'structured', -- structured | speech-aligned
+  status          TEXT NOT NULL DEFAULT 'draft', -- draft | queued | running | succeeded | failed
+  progress        REAL,
+  priority        INTEGER NOT NULL DEFAULT 0,
+  prioritized_at TEXT,
+  cues_json       TEXT NOT NULL DEFAULT '[]',
+  style_json      TEXT NOT NULL DEFAULT '{}',
+  srt_path        TEXT,
+  ass_path        TEXT,
+  output_path     TEXT,
+  error_json      TEXT,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  started_at      TEXT,
+  finished_at     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_assembly_subtitle_tracks_status
+  ON assembly_subtitle_tracks (status, updated_at);
+
+
+-- AI 总装对话：保留用户问题和 AI 的结构化剪辑建议，便于复盘。
+CREATE TABLE IF NOT EXISTS assembly_ai_messages (
+  id            TEXT PRIMARY KEY,
+  assembly_id   TEXT NOT NULL REFERENCES assemblies(id) ON DELETE CASCADE,
+  role          TEXT NOT NULL, -- user | assistant
+  content       TEXT NOT NULL,
+  payload_json  TEXT NOT NULL DEFAULT '{}',
+  created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assembly_ai_messages
+  ON assembly_ai_messages (assembly_id, created_at);
+
+-- 自动总装导演运行记录：run_key 保证服务重启或流水线重试时不会重复应用同一轮剪辑。
+CREATE TABLE IF NOT EXISTS assembly_automation_runs (
+  run_key       TEXT PRIMARY KEY,
+  assembly_id   TEXT NOT NULL REFERENCES assemblies(id) ON DELETE CASCADE,
+  kind          TEXT NOT NULL,
+  status        TEXT NOT NULL DEFAULT 'running', -- running | succeeded | failed
+  result_json   TEXT NOT NULL DEFAULT '{}',
+  error_json    TEXT,
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  finished_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_assembly_automation_runs
+  ON assembly_automation_runs (assembly_id, kind, updated_at DESC);
+
+-- 每次保存 EDL 前保留上一版，AI 中段切除或手工误操作都可恢复。
+CREATE TABLE IF NOT EXISTS assembly_edl_history (
+  id          TEXT PRIMARY KEY,
+  assembly_id TEXT NOT NULL REFERENCES assemblies(id) ON DELETE CASCADE,
+  title       TEXT NOT NULL,
+  edl_json    TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'draft',
+  qc_json     TEXT NOT NULL DEFAULT '{}',
+  reason      TEXT NOT NULL DEFAULT '',
+  created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assembly_edl_history
+  ON assembly_edl_history (assembly_id, created_at DESC);
+
+-- ── 发行中心 ─────────────────────────────────────────────────────
+-- 平台账号不保存登录凭据；登录态由各平台独立浏览器工作区持有。
+CREATE TABLE IF NOT EXISTS distribution_channels (
+  id            TEXT PRIMARY KEY,
+  drama_id      TEXT NOT NULL REFERENCES dramas(id) ON DELETE CASCADE,
+  platform      TEXT NOT NULL, -- kuaishou | douyin | bilibili | ...
+  account_label TEXT NOT NULL DEFAULT '',
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  config_json   TEXT NOT NULL DEFAULT '{}',
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  UNIQUE (drama_id, platform)
+);
+
+-- 一个发行任务固定绑定一版总装成片，之后总装再渲染也不会悄悄换片。
+CREATE TABLE IF NOT EXISTS distribution_tasks (
+  id                 TEXT PRIMARY KEY,
+  drama_id           TEXT NOT NULL REFERENCES dramas(id) ON DELETE CASCADE,
+  platform           TEXT NOT NULL,
+  render_id          TEXT NOT NULL REFERENCES assembly_renders(id) ON DELETE RESTRICT,
+  subtitle_track_id  TEXT REFERENCES assembly_subtitle_tracks(id) ON DELETE RESTRICT,
+  media_kind         TEXT NOT NULL DEFAULT 'subtitle-burned',
+  status             TEXT NOT NULL DEFAULT 'draft',
+  title              TEXT NOT NULL DEFAULT '',
+  description        TEXT NOT NULL DEFAULT '',
+    hashtags_json      TEXT NOT NULL DEFAULT '[]',
+    cover_path         TEXT,
+    cover_landscape_path TEXT,
+    platform_options_json TEXT NOT NULL DEFAULT '{}',
+  publish_mode       TEXT NOT NULL DEFAULT 'immediate', -- immediate | scheduled
+  scheduled_at       TEXT,
+  visibility         TEXT NOT NULL DEFAULT 'public', -- public | friends | private
+  author_declaration TEXT NOT NULL DEFAULT 'ai-generated',
+  collection_name    TEXT NOT NULL DEFAULT '',
+  interaction_json   TEXT NOT NULL DEFAULT '{}',
+  browser_json       TEXT NOT NULL DEFAULT '{}',
+  platform_post_id   TEXT,
+  platform_post_url  TEXT,
+  error_json         TEXT,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL,
+  prepared_at        TEXT,
+  published_at       TEXT,
+  priority           INTEGER NOT NULL DEFAULT 0,
+  prioritized_at     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_distribution_tasks_drama_status
+  ON distribution_tasks (drama_id, platform, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_distribution_tasks_render
+  ON distribution_tasks (render_id, platform, created_at DESC);
+
+-- 驳回修复周期：每次驳回自动重写关键帧提示词，并独立审计理由是否真正被吸收。
+CREATE TABLE IF NOT EXISTS prompt_remediation_cycles (
+  id                      TEXT PRIMARY KEY,
+  shot_id                 TEXT NOT NULL REFERENCES shots(id) ON DELETE CASCADE,
+  trigger_asset_id        TEXT,
+  trigger_media_kind      TEXT NOT NULL,
+  target                  TEXT NOT NULL DEFAULT 'keyframe',
+  status                  TEXT NOT NULL DEFAULT 'queued',
+  rejection_ids_json      TEXT NOT NULL DEFAULT '[]',
+  rejection_snapshot_json TEXT NOT NULL DEFAULT '[]',
+  job_id                  TEXT,
+  profile_id              TEXT NOT NULL DEFAULT '',
+  audit_json              TEXT NOT NULL DEFAULT '{}',
+  created_at              TEXT NOT NULL,
+  updated_at              TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_prompt_remediation_shot
+  ON prompt_remediation_cycles (shot_id, target, created_at DESC);

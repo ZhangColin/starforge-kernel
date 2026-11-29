@@ -1,0 +1,47 @@
+{
+  "name": "starforge-kernel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "dev": "node --watch src/server.ts",
+    "start": "node src/server.ts",
+    "start:prod": "node --env-file-if-exists=.env.production scripts/start-production.mjs",
+    "start:replit": "npm run build:web && HOST=0.0.0.0 PORT=5000 KERNEL_SERVE_WEB=1 KERNEL_DATA_DIR=/home/runner/starforge-data KERNEL_DISTRIBUTION_AUTOMATION_ENABLED=0 node scripts/start-production.mjs",
+    "web": "vite",
+    "dev:all": "node scripts/dev-all.mjs",
+    "typecheck": "tsc --noEmit",
+    "build:web": "vite build",
+    "profiles": "node src/cli/profiles.ts",
+    "tunnel": "node scripts/tunnel.mjs",
+    "seed:assets": "node scripts/seed-assets.mjs",
+    "rename:shot-images": "node scripts/rename-shot-images.ts",
+    "pilot:cognition": "node scripts/pilot-character-cognition.ts",
+    "distribution:audit": "node scripts/audit-distribution-platforms.mjs",
+    "release:verify": "node scripts/verify-release.mjs",
+    "backup:db": "node scripts/backup-database.mjs",
+    "data:relocate": "node scripts/relocate-data-paths.mjs",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "@clerk/react": "^6.16.1",
+    "@clerk/themes": "^2.4.57",
+    "@hono/clerk-auth": "^3.1.1",
+    "@hono/node-server": "^1.19.17",
+    "@openai/codex-sdk": "^0.154.0",
+    "hono": "^4.13.8"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.4",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^5.2.0",
+    "react": "^19.3.0",
+    "react-dom": "^19.3.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.6"
+  }
+}
