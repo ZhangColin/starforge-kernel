@@ -56,6 +56,8 @@ SMOKE='deploy/smoke-remote.sh'
 IMPORT='deploy/import-data.sh'
 IMPORT_IN='deploy/import-data-in-container.sh'
 LOCAL='deploy/local.sh'
+# 与 deploy/release.sh 的占位值判定同一个式子：赋值行的值是 CHANGE_ME
+PLACEHOLDER_VALUE='^[A-Za-z_][A-Za-z0-9_]*="?CHANGE_ME"?'
 
 echo '== A. 镜像与生产编排 =='
 check 'Dockerfile deps 阶段（按锁文件装依赖）' "$DOCKERFILE" '^FROM node:22-bookworm-slim AS deps$'
@@ -182,7 +184,17 @@ check '默认密钥沿用 aiplatform（semgravio-eu-1.pem）' "$REL" 'semgravio-
 check '远端应用目录 starforge-kernel（可覆盖）' "$REL" 'REMOTE_DIR="\$\{REMOTE_DIR:-starforge-kernel\}"'
 check 'infra 目录 semgravio-infra（可覆盖）' "$REL" 'INFRA_DIR="\$\{INFRA_DIR:-semgravio-infra\}"'
 check '域名与证书文件名取自站点配置（换域名不用改脚本）' "$REL" 'server_name.*"\$CONF"|"\$CONF".*server_name'
-check '本机环境值仍含占位时拒绝上传（防覆盖服务器上可用的值）' "$REL" 'CHANGE_ME'
+check '本机环境值仍有占位值时拒绝上传（防覆盖服务器上可用的值）' "$REL" 'CHANGE_ME.*\.env\.production'
+check '远端前置检查含占位值判定' "$REL" 'CHANGE_ME.*"\$ENV_FILE"'
+# 占位值检查只认赋值行的值：模板注释里也提到 CHANGE_ME，整文件匹配会让照模板填好值的环境值永远发不出去
+tmp_env=$(mktemp)
+sed -E 's/^([A-Za-z_][A-Za-z0-9_]*)=CHANGE_ME$/\1=filled-in/' "$ENVX" > "$tmp_env"
+if grep -qE "$PLACEHOLDER_VALUE" "$ENVX" && ! grep -qE "$PLACEHOLDER_VALUE" "$tmp_env"; then
+  ok '占位值检查只看赋值行：按模板填好值的环境值文件不会因注释被误拒'
+else
+  bad '占位值检查有问题：模板本身应命中占位值，填好值后不应再命中'
+fi
+rm -f "$tmp_env"
 check '前置检查含共享 nginx 健康' "$REL" 'semgravio-nginx'
 check '前置检查含 webnet' "$REL" 'docker network inspect webnet'
 check '前置检查含 Clerk 公钥格式' "$REL" 'CLERK_PUBLISHABLE_KEY 格式'

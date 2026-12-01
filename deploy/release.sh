@@ -50,8 +50,9 @@ if [ "${REMOTE_DIR:0:1}" = "/" ]; then APP_PATH="$REMOTE_DIR"; else APP_PATH="$H
 mkdir -p "$APP_PATH/deploy/certs"
 REMOTE
 if [ -f .env.production ]; then
-  if grep -q 'CHANGE_ME' .env.production; then
-    echo "错误：本机 .env.production 还含占位值 CHANGE_ME——先填好，免得把服务器上可用的环境值覆盖成模板" >&2
+  # 只看赋值行的值：模板的注释里也提到 CHANGE_ME，照模板复制出来的文件不该因此被拒
+  if grep -qE '^[A-Za-z_][A-Za-z0-9_]*="?CHANGE_ME"?' .env.production; then
+    echo "错误：本机 .env.production 还有变量的值是占位值 CHANGE_ME——先填好，免得把服务器上可用的环境值覆盖成模板" >&2
     exit 1
   fi
   scp -q -i "$SSH_KEY" .env.production "$REMOTE:$REMOTE_DIR/.env.production"
@@ -106,8 +107,8 @@ if [ ! -f "$ENV_FILE" ]; then
   bad=1
 else
   env_value() { grep -E "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' || true; }
-  if grep -q 'CHANGE_ME' "$ENV_FILE"; then
-    echo "   ✗ $ENV_FILE 还含占位值 CHANGE_ME——填好，或把可选项留空"
+  if grep -qE '^[A-Za-z_][A-Za-z0-9_]*="?CHANGE_ME"?$' "$ENV_FILE"; then
+    echo "   ✗ $ENV_FILE 里有变量的值还是占位值 CHANGE_ME——填好，或把可选项留空"
     bad=1
   fi
   pk=$(env_value CLERK_PUBLISHABLE_KEY)
