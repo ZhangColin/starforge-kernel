@@ -19,3 +19,12 @@ __pycache__/
 *.tsbuildinfo
 Thumbs.db
 .DS_Store
+
+# 部署：证书/私钥（deploy/certs/，沿用证书商原文件名）与本地排练的自签证书（deploy/local/certs/）永不入仓；
+# SQLite 数据库及其打包不提交（生产数据走 deploy/import-data.sh 直接传服务器）
+deploy/certs/
+deploy/local/certs/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*-data.tar.gz
