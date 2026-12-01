@@ -71,7 +71,7 @@ ssh -i "$SSH_KEY" -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCount
   "REMOTE_DIR=$REMOTE_DIR SERVICE=$SERVICE PKG_NAME=$PKG_NAME STRIP=$STRIP ALLOW_PATH_MISMATCH=$ALLOW_PATH_MISMATCH bash -s" <<'REMOTE'
 set -euo pipefail
 if [ "${REMOTE_DIR:0:1}" = "/" ]; then APP_PATH="$REMOTE_DIR"; else APP_PATH="$HOME/$REMOTE_DIR"; fi
-VOLUME="$SERVICE_data"
+VOLUME="${SERVICE}_data"
 
 docker volume inspect "$VOLUME" >/dev/null 2>&1 || docker volume create "$VOLUME" >/dev/null
 

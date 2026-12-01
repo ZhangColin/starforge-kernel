@@ -220,6 +220,12 @@ check '冒烟断言公开图床路由 /ref/*' "$SMOKE" '/ref/'
 check '冒烟断言前端产物带 Clerk 公钥' "$SMOKE" 'grep -qF -- "\$PUBLISHABLE_KEY"'
 check '冒烟的域名与公钥由调用方传入（脚本内不重复写）' "$SMOKE" 'starforge\.semgravio\.com|pk_test_|pk_live_' invert=1
 check '数据导入上传后校验 sha256' "$IMPORT" 'sha256sum'
+# 变量名后面直接跟下划线加字母时，bash 会把整个串当成另一个变量名（$SERVICE_data ≠ ${SERVICE}_data）；
+# 这类错误只在服务器上执行到那一行才暴露
+for f in deploy/*.sh; do
+  [ "$f" = deploy/validate.sh ] && continue    # 本文件自己的注释里就有这个反例
+  check "$f 没有把变量名与后缀直接拼在一起" "$f" '\$[A-Z]+_(data|codex|db|name|path|file)[[:space:]":]' invert=1
+done
 check '数据导入失败时现有数据保留并重启应用' "$IMPORT" '现有数据原样保留'
 check '数据导入删除服务器上的数据包副本' "$IMPORT" 'rm -f "\$HOME/\$PKG_NAME"'
 check '数据导入经辅助容器执行' "$IMPORT" '/deploy/import-data-in-container\.sh'
