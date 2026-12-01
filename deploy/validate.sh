@@ -208,6 +208,8 @@ check 'conf 与证书只经门禁安装' "$REL" 'install-nginx-conf\.sh" "\$SERV
 check '发布含上传步骤（scp）' "$REL" 'scp -q -i'
 check 'SKIP_BUILD=1 复用现有包开关' "$REL" 'SKIP_BUILD'
 check '发布冒烟走共用脚本 deploy/smoke-remote.sh' "$REL" 'bash deploy/smoke-remote\.sh'
+# 门禁 reload 的瞬间旧 nginx 进程还在应答；就绪探测若带 -k，别的站点会替本站回 200，冒烟就会打到旧配置
+check '就绪探测不带 -k（必须由本站证书应答，别的站点冒充不了）' "$REL" "until \[ \"\\\$\(curl -s -o /dev/null -w '%\{http_code\}' --resolve"
 check '运维冒烟与发布冒烟共用同一脚本（运维入口侧）' "$OPS" 'smoke-remote\.sh'
 check '运维冒烟的域名同样取自站点配置' "$OPS" 'server_name.*"\$CONF"'
 check '冒烟走真实 SNI（--resolve，不依赖隐式 443 兜底）' "$SMOKE" 'resolve'
@@ -260,12 +262,22 @@ for f in deploy/*.sh deploy/*.yml deploy/*.Dockerfile deploy/*.example deploy/ng
 done
 
 echo '== K. 运维入口 =='
-for c in 'status\)' 'logs\)' 'restart\)' 'smoke\)' 'dump\)' 'dump-all\)' 'codex-login\)' 'sh\)'; do
+for c in 'status\)' 'logs\)' 'restart\)' 'smoke\)' 'dump\)' 'dump-all\)' 'restore-db|restore-all\)' 'codex-login\)' 'sh\)'; do
   check "运维入口子命令 $c" "$OPS" "^  $c"
 done
 check '未知子命令用法＋非零退出' "$OPS" 'exit 64'
 check '数据库备份用应用自带的一致性快照脚本' "$OPS" 'scripts/backup-database\.mjs'
+check '数据库备份直接取快照子目录，备份目录下就是 kernel.sqlite（不多一层时间戳目录）' "$OPS" '^docker cp "\$SERVICE:\$root/\$\(docker exec .*"\$HOME/\$name"$'
+check '数据库备份在容器里的中转目录每次唯一（上次中断的残留不会让这次取到两个子目录）' "$OPS" '^root="/tmp/kernel-backup-\$\(date \+%Y%m%d-%H%M%S\)"$'
 check '完整备份无论成败都把应用拉起来' "$OPS" "trap 'docker start"
+check '完整备份不含历次导入、恢复留在卷内的旧数据目录' "$OPS" "--exclude='\./\.restore-\*'"
+RESTORE='deploy/restore-in-container.sh'
+check '恢复经辅助容器执行 deploy/restore-in-container.sh' "$OPS" '/deploy/restore-in-container\.sh'
+check '恢复失败时现有数据保留并重启应用' "$OPS" '现有数据原样保留'
+check '恢复脚本：先取到临时目录并校验数据库，通过了才替换' "$RESTORE" 'inspect-data\.mjs "\$WORK/new/kernel\.sqlite" "\$DATA"'
+check '恢复脚本：校验不过时带走临时目录' "$RESTORE" "trap 'rm -rf \"\\\$WORK\"' EXIT"
+check '恢复脚本：换上之后取消清除，旧数据留在 old/ 供人工确认' "$RESTORE" '^trap - EXIT$'
+check '恢复脚本：只恢复数据库时媒体文件不动' "$RESTORE" 'for entry in "\$DATA"/kernel\.sqlite\*; do mv'
 
 echo
 if [ "$fail" -eq 0 ]; then

@@ -47,8 +47,16 @@ function* embeddedPrefixes(value, pattern) {
   }
 }
 
-const db = new DatabaseSync(dbPath);
-const integrity = db.prepare("PRAGMA integrity_check").get()?.integrity_check;
+// SQLite 打开文件时不读内容，文件是不是真数据库要到第一条语句才报错，所以两步放在一起试
+let db;
+let integrity;
+try {
+  db = new DatabaseSync(dbPath);
+  integrity = db.prepare("PRAGMA integrity_check").get()?.integrity_check;
+} catch (error) {
+  console.error(`   ✗ 打不开数据库（不是有效的 SQLite 文件，或路径不对）：${error.message}`);
+  process.exit(2);
+}
 console.log(`   完整性：${String(integrity)}`);
 
 const tables = db.prepare(

@@ -207,8 +207,10 @@ echo "-- 共享 nginx 配置与证书经门禁安装（撞车即拒/语法门禁
 "$INFRA_PATH/install-nginx-conf.sh" "$SERVICE" "$PWD/deploy/nginx/$SERVICE.conf" "$PWD/deploy/certs"
 
 echo "-- 等应用就绪（经共享 nginx 探 HTTPS 首页，最长 120s）"
+# 不加 -k：必须由本站自己的证书应答才算就绪。门禁刚 reload 的瞬间，新连接还可能落到正在退出的旧进程上，
+# 那时不校验证书的话，别的站点的默认配置会替本站回一个 200，后面的冒烟就会打到旧配置。
 i=0
-until [ "$(curl -sk -o /dev/null -w '%{http_code}' --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/")" = "200" ]; do
+until [ "$(curl -s -o /dev/null -w '%{http_code}' --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/")" = "200" ]; do
   i=$((i+1))
   [ "$i" -ge 60 ] && { echo "应用 120s 未就绪；查日志：deploy/server.sh logs"; exit 1; }
   sleep 2
